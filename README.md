@@ -14,3 +14,10 @@ supporting lba28(up to 137gb). pcmcia ata device is not tested.
 * pc110_ps2menupatch.py
 
 adding ps2.exe settings on easy-setup. not fully implementation. not good icon...
+
+
+## usage
+
+```
+xxxpatch.py input output
+```
