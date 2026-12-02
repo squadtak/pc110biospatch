@@ -3,9 +3,28 @@
 
 Usage:
     python pc110_32mbpatch.py <input BIOS> <output BIOS>
+    python pc110_32mbpatch.py --check <input BIOS>
 
-The input must be the original 256KB PC110 BIOS image (the file is not
-checked). The output is a complete 256KB image to flash.
+Only Python is needed. The input is the 256KB PC110 BIOS image; the output
+is a complete 256KB image to flash.
+
+Messages
+  patched <in> -> <out>
+  already patched <in> -> <out>      (output = input, unchanged)
+  not patched: other 32MB patch code already in (N bytes differ)
+      an older version of this patch, or the other script of the pair
+      (pc110_32mbpatch.py = without, pc110_32mbpostpatch.py = with the POST
+      code display): patch the original BIOS instead
+  not patched: F000:xxxx area in use
+  not patched: unexpected bytes at <addresses>
+  not patched: <file> is not 256KB
+  On an error no output is written and the exit code is 1.
+
+--check prints the state only:
+  patched                                  exit code 0
+  patched (other code: N bytes differ)     exit code 0
+  not patched                              exit code 1
+  unknown: <reason>                        exit code 2
 
 What it changes
   * RAM sizing: a 32MB module uses two 16MB banks (RAS2+RAS3). The BIOS sized
@@ -24,14 +43,34 @@ What it changes
     at 47/63MB and all 32MB are used. The same image works on both boards.
   * The memory count shows its progress ("nnnnn KB") while it runs.
 
+Other patches: apply the TFT video BIOS patch (tftpatch.py) before this one
+(it sets C000:01CB, which this patch overwrites). The LBA patch
+(pc110_lbapatch.py) uses other places and can be applied before or after.
+
 New code lives in zero padding of the F000 segment (F000:E070-E2AF) and is
-reached by jumps; the F000 checksum byte is F000:E2B0. The SMM and video BIOS
-changes keep their byte sums.
+reached by jumps. All checksums are computed from the patched image:
+  * video BIOS: C000:0000-8CA7 sums to 0, checksum byte C000:8CA7
+  * E000 segment (video BIOS + SMM code, file 20000-2FFFF) sums to 0, using
+    C000:8DFF (INT3 filler after the video BIOS checksum range)
+  * F000 segment sums to 0, checksum byte F000:E2B0 (zero padding)
 """
 import sys
 
-F000 = 0x30000            # file offset of F000:0000
-CHECKSUM = 0x3E2B0        # F000:E2B0, makes the F000 segment sum zero
+VB_SUM = (0x20000, 0x28CA7)   # video BIOS checksum range, checksum byte last
+E000_SUM = (0x20000, 0x28DFF)  # E000 segment start, filler byte that balances it
+F000_SUM = (0x30000, 0x3E2B0)   # F000 segment start, checksum byte F000:E2B0
+FREE = (0x3E070, 0x3E2B0)     # F000:E070-E2B0, zero in the original BIOS
+BANK_FIX = (0x338A2, 0x338AD)  # RAM sizing fix: in every version of this patch
+
+SITE = "site"   # original code/data must be there
+AREA = "area"   # zero padding
+BASE = "base"   # video BIOS linear base A24..A20: any value 00h-1Fh
+
+
+def checksum(d, start, at, size):
+    """Set d[at] so that d[start:start+size] sums to 0 (mod 256)."""
+    d[at] = 0
+    d[at] = -sum(d[start:start + size]) & 0xFF
 
 
 def code(listing):
@@ -39,26 +78,28 @@ def code(listing):
     return bytes.fromhex("".join(l.split(";")[0] for l in listing.splitlines()))
 
 
-# (file offset, new bytes)
+# (file offset, address, kind, original bytes, new bytes or None = keep original)
 PATCHES = [
-    # Video BIOS: linear frame buffer base byte 0Ch (12MB) -> 2Fh: XR08 = F8h, the window
-    # is at 31MB (no mod) or 47MB, and the base reported to display drivers is 47MB
-    # was: 0c
-    (0x201CB, code('''
-    2f  ; C000:01CB  data
+    # Video BIOS: linear frame buffer base A31..A24 00h -> 02h (the video BIOS sets XR08
+    # bit 7 = 65535 ADDHI when this byte is not 0, and adds it to the reported base)
+    # was: 00
+    (0x201B6, "C000:01B6", SITE, bytes.fromhex("00"), code('''
+    02  ; C000:01B6  data
     ''')),
 
-    # Video BIOS checksum byte (the checksum covers C000:0000-8CA7)
-    # was: dc
-    (0x28CA7, code('''
-    b9  ; C000:8CA7  data
+    # Video BIOS: linear frame buffer base A24..A20 (00h-1Fh) 0Ch (12MB) -> 0Fh. Together:
+    # XR08 = F8h (window at 31MB without the mod, 47MB with it) and the base reported
+    # to display drivers is 02F0h x 64KB = 47MB
+    # was: any value 00h-1Fh (0ch in the original BIOS)
+    (0x201CB, "C000:01CB", BASE, bytes.fromhex("0c"), code('''
+    0f  ; C000:01CB  data
     ''')),
 
     # SMM (Easy-Setup 'Installed', AX=5380h BH=89h CH=6): card size from chipset reg 03h
     # (E900:3202 'mov al,..' keeps its opcode; the CH=7 immediate at 320Ah becomes 05h
     # so the E000 byte sum is unchanged). Runs from the SMRAM copy of E000:9000-FC4F.
     # was: b0 04 e8 5a 32 eb 02 b0 e9
-    (0x2C202, code('''
+    (0x2C202, "E900:3202", SITE, bytes.fromhex("b0 04 e8 5a 32 eb 02 b0 e9"), code('''
     b0 03     ; E900:3202  mov al,0x3
     e8 d2 31  ; E900:3204  call 0x63d9
     eb 1a     ; E900:3207  jmp 0x3223
@@ -67,7 +108,7 @@ PATCHES = [
 
     # SMM: card ID lookup, compacted (same result as the original 31-byte routine)
     # was: 2a ff 8a d8 80 e3 03 d1 e3 2e 8b
-    (0x2C214, code('''
+    (0x2C214, "E900:3214", SITE, bytes.fromhex("2a ff 8a d8 80 e3 03 d1 e3 2e 8b"), code('''
     8a d8           ; E900:3214  mov bl,al
     83 e3 03        ; E900:3216  and bx,0x3
     2e 8a 9f 1f 32  ; E900:3219  mov bl,BYTE PTR cs:[bx+0x321f]
@@ -76,13 +117,13 @@ PATCHES = [
 
     # SMM: card size table by ID pins {8,4,4,0} MB
     # was: 9f 33 32 83
-    (0x2C21F, code('''
+    (0x2C21F, "E900:321F", SITE, bytes.fromhex("9f 33 32 83"), code('''
     08 04 04 00  ; E900:321F  data
     ''')),
 
     # SMM: card MB = sum over the two reg 03h nibbles of (1 << (n & 7)) >> 1
     # was: fb ff 74 0b f7 c3 00 80 74 05 81 e3 ff 7f f9 c3 08 00 04 00 04 00 00 00
-    (0x2C223, code('''
+    (0x2C223, "E900:3223", SITE, bytes.fromhex("fb ff 74 0b f7 c3 00 80 74 05 81 e3 ff 7f f9 c3 08 00 04 00 04 00 00 00"), code('''
     31 db     ; E900:3223  xor bx,bx
     8a d0     ; E900:3225  mov dl,al
     8a ca     ; E900:3227  mov cl,dl
@@ -98,20 +139,24 @@ PATCHES = [
 
     # RAM sizing (F000:3836): bank register = 2 + (cl & 2)/2 ...      (was cl & 1)
     # was: 01
-    (0x338A2, code('''
+    (0x338A2, "F000:38A2", SITE, bytes.fromhex("01"), code('''
     02  ; F000:38A2  data
     ''')),
 
     # RAM sizing: ... high nibble if cl & 1  (was cl & 2) -> banks sized 0,1,2,3, the order
     # the chipset stacks them (the original 0,2,1,3 broke 2-bank 32MB modules)
     # was: 02
-    (0x338AD, code('''
+    (0x338AD, "F000:38AD", SITE, bytes.fromhex("02"), code('''
     01  ; F000:38AD  data
     ''')),
 
+    # POST code routine (port 190h/80h): jump to the POST code display
+    # -> only in pc110_32mbpostpatch.py; must stay original here
+    (0x355AD, "F000:55AD", SITE, bytes.fromhex("9c 52 ba 90 01"), None),
+
     # Extended memory count loop (protected mode): jump to the count hook
     # was: 83 c3 40 fe 06 4c 00
-    (0x36095, code('''
+    (0x36095, "F000:6095", SITE, bytes.fromhex("83 c3 40 fe 06 4c 00"), code('''
     e9 d8 7f  ; F000:6095  jmp 0xe070
     90        ; F000:6098  nop
     90        ; F000:6099  nop
@@ -122,7 +167,7 @@ PATCHES = [
     # Count hook (zero padding): progress display every 64KB; at 31MB (BX=7800h) run the
     # ADDHI mod test and stop the count there unless the mod was found
     # was: zero padding
-    (0x3E070, code('''
+    (0x3E070, "F000:E070", AREA, bytes(27), code('''
     83 c3 40     ; F000:E070  add bx,0x40
     e8 ba 01     ; F000:E073  call 0xe230
     81 fb 00 78  ; F000:E076  cmp bx,0x7800
@@ -134,11 +179,16 @@ PATCHES = [
     e9 1e 80     ; F000:E088  jmp 0x60a9
     ''')),
 
+    # POST code display: 2 hex digits, white on red, bottom-right of the text screen
+    # (B800:0F9C; protected mode uses the BIOS GDT selector 28h = B8000h)
+    # -> only in pc110_32mbpostpatch.py; must stay original here
+    (0x3E100, "F000:E100", AREA, bytes(76), None),
+
     # ADDHI mod test. 65535 linear window (XR08=F8h) at 31MB = no mod (ADDHI = A24|A25),
     # only at 47MB = mod (ADDHI = A25 | (A24 & !A23)). The card banks (reg 03h) are off
     # during the test, so DRAM at 31MB cannot collide with VRAM. ZF=1: mod found.
     # was: zero padding
-    (0x3E160, code('''
+    (0x3E160, "F000:E160", AREA, bytes(194), code('''
     66 60                          ; F000:E160  pushad
     06                             ; F000:E162  push es
     0f a0                          ; F000:E163  push fs
@@ -225,7 +275,7 @@ PATCHES = [
     # Count progress: 'nnnnn KB' one row below the cursor, where the BIOS then prints
     # 'nnnnn KB OK'; hardware cursor on the first digit; nothing on a warm boot
     # was: zero padding
-    (0x3E230, code('''
+    (0x3E230, "F000:E230", AREA, bytes(121), code('''
     60              ; F000:E230  pusha
     1e              ; F000:E231  push ds
     06              ; F000:E232  push es
@@ -283,20 +333,65 @@ PATCHES = [
 ]
 
 
+def state(d):
+    """(state, detail), state = 'none' | 'patched' | 'other-code' | 'unknown'."""
+    regions = [(off, name, kind, was, was if new is None else new)
+               for off, name, kind, was, new in PATCHES]
+    cur = lambda off, n: bytes(d[off:off + n])
+    if all(cur(off, len(new)) == new for off, _, _, _, new in regions):
+        return "patched", ""
+    target = {off + i: b for off, _, _, _, new in regions for i, b in enumerate(new)}
+    if any(d[o] == target[o] for o in BANK_FIX):
+        n = sum(d[o] != b for o, b in target.items())
+        return "other-code", "%d bytes differ" % n
+    used = [i for i in range(FREE[0], FREE[1] + 1) if d[i]]
+    if used:
+        return "unknown", "F000:%04X area in use" % (used[0] - 0x30000)
+    bad = [name for off, name, kind, was, _ in regions
+           if (d[off] > 0x1F if kind == BASE else cur(off, len(was)) != was)]
+    if bad:
+        return "unknown", "unexpected bytes at " + "/".join(bad)
+    return "none", ""
+
+
 def main():
+    check = sys.argv[1:2] == ["--check"]
     if len(sys.argv) != 3:
-        sys.exit(f"usage: python {sys.argv[0]} <input BIOS> <output BIOS>")
-    src, dst = sys.argv[1], sys.argv[2]
+        sys.exit("usage: pc110_32mbpatch.py <in.bin> <out.bin> | --check <in.bin>")
+    src = sys.argv[2] if check else sys.argv[1]
     d = bytearray(open(src, "rb").read())
+    if len(d) != 0x40000:
+        if check:
+            print("unknown: %s is not 256KB" % src)
+            sys.exit(2)
+        sys.exit("not patched: %s is not 256KB" % src)
 
-    for off, new in PATCHES:
-        d[off:off + len(new)] = new
+    st, detail = state(d)
+    if check:
+        print({"none": "not patched", "patched": "patched",
+               "other-code": "patched (other code: %s)" % detail,
+               "unknown": "unknown: " + detail}[st])
+        sys.exit({"none": 1, "patched": 0, "other-code": 0, "unknown": 2}[st])
+    dst = sys.argv[2]
+    if st == "patched":
+        open(dst, "wb").write(d)
+        print("already patched %s -> %s" % (src, dst))
+        return
+    if st != "none":
+        sys.exit("not patched: " + ("other 32MB patch code already in (%s)" % detail
+                                    if st == "other-code" else detail))
 
-    d[CHECKSUM] = 0
-    d[CHECKSUM] = -sum(d[F000:F000 + 0x10000]) & 0xFF   # F000 segment sum = 0
+    for off, _, _, _, new in PATCHES:
+        if new is not None:
+            d[off:off + len(new)] = new
+
+    checksum(d, VB_SUM[0], VB_SUM[1], VB_SUM[1] + 1 - VB_SUM[0])    # video BIOS
+    checksum(d, E000_SUM[0], E000_SUM[1], 0x10000)                   # E000 segment
+    checksum(d, F000_SUM[0], F000_SUM[1], 0x10000)                   # F000 segment
+    assert state(d)[0] == "patched"
 
     open(dst, "wb").write(d)
-    print(f"wrote {dst}")
+    print("patched %s -> %s" % (src, dst))
 
 
 if __name__ == "__main__":

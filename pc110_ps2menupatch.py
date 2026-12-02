@@ -7,13 +7,88 @@ small block of DS data (images/labels/hits/code stubs) that the hook (hook.S) co
 UI only: radio buttons / check boxes toggle on screen, nothing is written to CMOS yet.
 
 usage: pc110_ps2menupatch.py <orig_bios.BIN> <out.BIN>
-needs GNU as / objcopy on PATH (msys2 ucrt64).
+stand-alone: needs only Python (the code of the .S files is embedded in ASM_CACHE; GNU as is used only if it changes).
+--check <in.bin> says whether the menu patch is in (exit 0 patched / 1 not patched / 2 unknown).
 """
 import os, struct, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-from lzw import lzw_dec
-from lzwenc import lzw_enc
+
+
+# ---------------------------------------------------------------- LZW codec of the Easy-Setup image (GIF style, 9-12 bits)
+def lzw_dec(data):
+    pos=0; out=bytearray()
+    nbits=9; limit=0x200; nxt=0x102; table={}; prev=None
+    bp=0  # bit pos
+    def rd():
+        nonlocal bp
+        v=0
+        for i in range(nbits):
+            byte=data[(bp+i)>>3]
+            v|=((byte>>((bp+i)&7))&1)<<i
+        bp+=nbits
+        return v
+    def expand(c):
+        s=bytearray()
+        while c>0xff:
+            p,ch=table[c]; s.append(ch); c=p
+        s.append(c); s.reverse(); return bytes(s)
+    while (bp+nbits)<=len(data)*8:
+        c=rd()
+        if c==0x101: break
+        if c==0x100:
+            nbits=9;limit=0x200;nxt=0x102;table={};prev=None
+            continue
+        if prev is None:
+            out+=bytes([c]); prev=c; continue
+        if c<nxt or c<=0xff:
+            s=expand(c)
+        else:
+            s=expand(prev); s=s+s[:1]
+        out+=s
+        table[nxt]=(prev,s[0]); nxt+=1
+        prev=c
+        if nxt>=limit and nbits<12: nbits+=1; limit<<=1
+    return bytes(out),bp
+
+
+def lzw_enc(src):
+    out=bytearray(); acc=0; nacc=0
+    def put(code,nb):
+        nonlocal acc,nacc
+        acc|=code<<nacc; nacc+=nb
+        while nacc>=8:
+            out.append(acc&0xff); acc>>=8; nacc-=8
+    nbits=9; limit=0x200
+    put(0x100,nbits)
+    d={}; nxt=0x102      # encoder dict
+    dn=0x102             # decoder's nxt after processing codes
+    first=True
+    w=None
+    def emit(c):
+        nonlocal dn,nbits,limit,first
+        put(c,nbits)
+        if first: first=False
+        else:
+            dn+=1
+            if dn>=limit and nbits<12: nbits+=1; limit<<=1
+    def clear():
+        nonlocal nbits,limit,d,nxt,dn,first
+        put(0x100,nbits)
+        nbits=9;limit=0x200;d={};nxt=0x102;dn=0x102;first=True
+    for b in src:
+        if w is None: w=b; continue
+        k=(w,b)
+        if k in d: w=d[k]; continue
+        emit(w)
+        d[k]=nxt; nxt+=1
+        w=b
+        if nxt>=4093: 
+            emit(w); w=None; clear()
+    if w is not None: emit(w)
+    put(0x101,nbits)
+    if nacc: out.append(acc&0xff)
+    return bytes(out)
+
 
 STUB_END = 0x2BF          # end of the self-extracting stub / start of the LZW stream
 BLOB_ES = 0x3A000         # offset of our blob inside the decompressed image (RAM 8A00:0000)
@@ -97,6 +172,17 @@ def hit(x1, y1, x2, y2, h):
 
 
 def asm_at(src, addr, syms):
+    """Machine code of tools/<src> for load address `addr` and symbol values `syms`: the embedded ASM_CACHE (assembled
+    from the .S files), so this file is stand-alone.  A call that is not in the cache (changed source or parameters) is
+    assembled for real (GNU as, needs the .S files next to this script); set PS2MENU_ASM=1 to always assemble."""
+    if not os.environ.get('PS2MENU_ASM'):
+        for e in ASM_CACHE:
+            if e['src'] == src and e['addr'] == addr and e['defs'] == dict(syms):
+                return e['code'], dict(e['syms'])
+    return asm_real(src, addr, syms)
+
+
+def asm_real(src, addr, syms):
     """Assemble tools/<src> (GNU as, 16-bit) to run at `addr`; returns (code bytes, {label: address}).
     (The binutils here have no x86 ELF linker: the PC-relative references to absolute ROM addresses come out of `as`
     as PC16 relocations against *ABS* whose data holds target + field offset; they are fixed up here.)"""
@@ -122,6 +208,165 @@ def asm_at(src, addr, syms):
         return bytes(code), sym
 
 
+# Pre-assembled code of the .S files (v1.S, p2.S, par.S, engine.S, hook.S) for the parameters of this build.  The
+# `build_all` pass of v1.S appears twice with different RES_FIRST.  Regenerate: PS2MENU_ASM=1 and record asm_at().
+ASM_CACHE = [
+    dict(src='p2.S', addr=36638,
+         defs={'HOST': 24, 'MODEVAR': 36630, 'MODE_BASE': 96, 'SEL': 38420},
+         syms={'cur_idx': 36638, 'i1': 36650, 'i2': 36664, 'selhook': 36666, 'h3': 36680},
+         code=bytes.fromhex("""
+             a1 40 01 83 f8 01 75 04 31 db f8 c3 83 f8 18 75 09 8b 1e 16 8f 83 eb 60 f8 c3 f9 c3 e8 e1 ff 72
+             09 31 c0 8a 87 14 96 e9 31 7d 31 c0 e9 2c 7d 90
+         """)),
+    dict(src='v1.S', addr=37698,
+         defs={'ALARM': 36636, 'BLOB_SEG': 35328, 'CUR_IDX': 36638, 'FARTAB': 38454, 'FT_ALARM_COMMIT': 32, 'FT_ALARM_LOAD': 28, 'FT_COMMIT': 0, 'FT_DEFAULTS': 20, 'FT_IRQ': 8, 'FT_PAR': 12, 'FT_PAR_COMMIT': 16, 'FT_RESUME': 24, 'FT_SPIN': 4, 'HOST': 24, 'MODEVAR': 36630, 'MODE_BASE': 96, 'PARENT': 36632, 'PENDING': 36634, 'POWER_CODE': 97, 'RESTORE3': 512, 'RESUME_CODE': 102, 'RES_FIRST': 33256, 'SEL': 38420},
+         syms={'common': 37698, 'c5': 37738, 'real': 37757, 'go': 37766, 'two': 37776, 'save_sel': 37790, 's3': 37804, 'popup_close': 37807, 'virt': 37827, 'open11': 37854, 'v1_fcall': 37880, 'fc1': 37901, 'v1_ok': 37902, 'alarm_open': 37919, 'ao0': 37948, 'ao1': 37980, 'ao9': 38025, 'alarm_exit': 38026, 'alarm_ok': 38044, 'ak1': 38058, 'ak2': 38081, 'alarm_cancel': 38093, 'ac9': 38103, 'par_ok': 38105, 'init_ok': 38113, 'v1_fcall_quiet': 38119},
+         code=bytes.fromhex("""
+             50 e8 58 00 b8 01 00 e8 7f 2c b8 00 00 e8 0b 24 58 a9 00 80 74 12 25 ff 7f 83 f8 60 72 0a 89 c3
+             83 eb 60 c6 87 14 96 00 83 f8 60 72 0e a3 16 8f a3 3e 01 c7 06 40 01 18 00 eb 09 c7 06 3e 01 18
+             00 a3 40 01 83 3e 1a 8f 00 75 03 e9 cc 2d e8 c9 2d a1 1a 8f c7 06 1a 8f 00 00 eb a4 50 53 e8 7b
+             fb 72 07 a0 44 01 88 87 14 96 5b 58 c3 a1 18 8f 85 c0 75 0d c7 06 3e 01 01 00 c7 06 40 01 01 00
+             c3 a3 16 8f c7 06 18 8f 00 00 c7 06 3e 01 60 00 c7 06 40 01 18 00 83 c4 04 e9 7e 2d 50 e8 bc ff
+             58 9a 00 02 00 8a a3 18 8f c7 06 40 01 0b 00 e8 26 7e e8 ea 7f c3 50 b8 01 00 e8 cc 2b 58 ff 9c
+             36 96 85 c9 74 05 51 53 e8 11 15 c3 52 be 00 00 e8 e3 ff e8 22 99 e8 50 99 58 e9 23 ff f6 06 ff
+             81 04 75 63 b8 01 00 e8 9f 2b b8 00 00 e8 2b 23 ff 1e 52 96 bb b4 14 b9 06 00 53 51 8b 07 8b 4f
+             06 8b 5f 08 e8 bf 2a 59 5b 83 c3 0b e2 ec e8 0a 81 e8 69 84 bb a4 85 b9 04 00 80 4f 0b 10 83 c3
+             0c e2 f7 c7 06 42 01 00 00 c7 06 44 01 00 00 e8 83 81 c7 06 1c 8f 01 00 c7 06 46 01 00 00 c7 06
+             40 01 02 00 e9 d3 2c c3 c7 06 1c 8f 00 00 c7 06 1a 8f 66 00 b8 61 00 e9 a6 fe 83 3e 1c 8f 00 75
+             07 b8 01 00 e8 22 2b c3 83 c4 02 b8 01 00 e8 18 2b e8 47 84 e8 d2 83 83 f8 ff 75 03 e9 1b 83 ff
+             1e 56 96 e8 72 98 e8 a0 98 eb bd 83 3e 1c 8f 00 75 03 e9 8d 6e eb b1 e8 4e 7d be 10 00 eb 06 e8
+             46 7d be 14 00 ff 9c 36 96 e8 4c 98 e8 7a 98 c3
+         """)),
+    dict(src='v1.S', addr=37698,
+         defs={'ALARM': 36636, 'BLOB_SEG': 35328, 'CUR_IDX': 36638, 'FARTAB': 38454, 'FT_ALARM_COMMIT': 32, 'FT_ALARM_LOAD': 28, 'FT_COMMIT': 0, 'FT_DEFAULTS': 20, 'FT_IRQ': 8, 'FT_PAR': 12, 'FT_PAR_COMMIT': 16, 'FT_RESUME': 24, 'FT_SPIN': 4, 'HOST': 24, 'MODEVAR': 36630, 'MODE_BASE': 96, 'PARENT': 36632, 'PENDING': 36634, 'POWER_CODE': 97, 'RESTORE3': 512, 'RESUME_CODE': 102, 'RES_FIRST': 33288, 'SEL': 38420},
+         syms={'common': 37698, 'c5': 37738, 'real': 37757, 'go': 37766, 'two': 37776, 'save_sel': 37790, 's3': 37804, 'popup_close': 37807, 'virt': 37827, 'open11': 37854, 'v1_fcall': 37880, 'fc1': 37901, 'v1_ok': 37902, 'alarm_open': 37919, 'ao0': 37948, 'ao1': 37980, 'ao9': 38025, 'alarm_exit': 38026, 'alarm_ok': 38044, 'ak1': 38058, 'ak2': 38081, 'alarm_cancel': 38093, 'ac9': 38103, 'par_ok': 38105, 'init_ok': 38113, 'v1_fcall_quiet': 38119},
+         code=bytes.fromhex("""
+             50 e8 58 00 b8 01 00 e8 7f 2c b8 00 00 e8 0b 24 58 a9 00 80 74 12 25 ff 7f 83 f8 60 72 0a 89 c3
+             83 eb 60 c6 87 14 96 00 83 f8 60 72 0e a3 16 8f a3 3e 01 c7 06 40 01 18 00 eb 09 c7 06 3e 01 18
+             00 a3 40 01 83 3e 1a 8f 00 75 03 e9 cc 2d e8 c9 2d a1 1a 8f c7 06 1a 8f 00 00 eb a4 50 53 e8 7b
+             fb 72 07 a0 44 01 88 87 14 96 5b 58 c3 a1 18 8f 85 c0 75 0d c7 06 3e 01 01 00 c7 06 40 01 01 00
+             c3 a3 16 8f c7 06 18 8f 00 00 c7 06 3e 01 60 00 c7 06 40 01 18 00 83 c4 04 e9 7e 2d 50 e8 bc ff
+             58 9a 00 02 00 8a a3 18 8f c7 06 40 01 0b 00 e8 26 7e e8 ea 7f c3 50 b8 01 00 e8 cc 2b 58 ff 9c
+             36 96 85 c9 74 05 51 53 e8 11 15 c3 52 be 00 00 e8 e3 ff e8 22 99 e8 50 99 58 e9 23 ff f6 06 1f
+             82 04 75 63 b8 01 00 e8 9f 2b b8 00 00 e8 2b 23 ff 1e 52 96 bb b4 14 b9 06 00 53 51 8b 07 8b 4f
+             06 8b 5f 08 e8 bf 2a 59 5b 83 c3 0b e2 ec e8 0a 81 e8 69 84 bb a4 85 b9 04 00 80 4f 0b 10 83 c3
+             0c e2 f7 c7 06 42 01 00 00 c7 06 44 01 00 00 e8 83 81 c7 06 1c 8f 01 00 c7 06 46 01 00 00 c7 06
+             40 01 02 00 e9 d3 2c c3 c7 06 1c 8f 00 00 c7 06 1a 8f 66 00 b8 61 00 e9 a6 fe 83 3e 1c 8f 00 75
+             07 b8 01 00 e8 22 2b c3 83 c4 02 b8 01 00 e8 18 2b e8 47 84 e8 d2 83 83 f8 ff 75 03 e9 1b 83 ff
+             1e 56 96 e8 72 98 e8 a0 98 eb bd 83 3e 1c 8f 00 75 03 e9 8d 6e eb b1 e8 4e 7d be 10 00 eb 06 e8
+             46 7d be 14 00 ff 9c 36 96 e8 4c 98 e8 7a 98 c3
+         """)),
+    dict(src='engine.S', addr=576,
+         defs={'BIND_DIR': 3136, 'DIG0': 20269, 'DIG1': 20327, 'DIG2': 20383, 'DIG3': 20439, 'DIG4': 20495, 'DIG5': 20551, 'DIG6': 20607, 'DIG7': 20663, 'DIG8': 20719, 'DIG9': 20775, 'IDX_IRQMAP': 16, 'IDX_RESUME': 6, 'IRQ_FIRST': 33416, 'MODEVAR': 36630, 'MODE_BASE': 96, 'PAR_IMG': 32974, 'RES_FIRST': 33288},
+         syms={'f_e_commit': 576, 'f_e_spin': 605, 'f_e_irq': 634, 'f_e_par': 663, 'f_e_par_commit': 692, 'f_e_defaults': 721, 'f_e_resume': 750, 'f_e_alarm_load': 779, 'f_e_alarm_commit': 808, 'smi': 837, 'rd8': 846, 'rd8_a': 856, 'rd8_b': 858, 'rd8_ext': 862, 'rd8_c': 870, 'rd8_d': 872, 'wr8': 876, 'w8_a': 895, 'w8_b': 897, 'w8_c': 903, 'w8_d': 905, 'w8_ext': 908, 'w8_commit': 918, 'w8_end': 928, 'rmw': 933, 'rmw1': 962, 'digval': 966, 'dv1': 973, 'dv2': 988, 'digptr': 993, 'setnum': 1005, 'getnum': 1043, 'recs': 1067, 'recs1': 1084, 'skiprec': 1086, 'sk1': 1105, 'sk2': 1116, 'sk3': 1121, 'sk4': 1126, 'findrec': 1131, 'fr1': 1139, 'fr2': 1152, 'fr8': 1157, 'fr9': 1158, 'eng_init': 1160, 'in_walk': 1171, 'in_slave': 1191, 'in_radio': 1196, 'in_r1': 1218, 'in_r3': 1229, 'in_r4': 1231, 'in_r5': 1233, 'in_r6': 1243, 'in_check': 1258, 'in_c1': 1287, 'in_spin': 1292, 'in_s1': 1314, 'in_s2': 1322, 'in_special': 1328, 'in_sp1': 1338, 'in_sp2': 1345, 'e_commit': 1347, 'cm0': 1364, 'cm1': 1374, 'cm_walk': 1381, 'cm_radio': 1405, 'cm_r1': 1420, 'cm_r2': 1437, 'cm_pm': 1454, 'cm_smm': 1461, 'cm_r3': 1490, 'cm_check': 1503, 'cm_c0': 1532, 'cm_slave': 1567, 'cm_c1': 1576, 'cm_c2': 1587, 'cm_spin': 1597, 'cm_s1': 1617, 'cm_done': 1627, 'e_spin': 1631, 'sp_wrap_lo': 1678, 'sp_dn': 1682, 'sp_wrap_hi': 1690, 'sp_set': 1692, 'sp_none': 1701, 'irq_setcol': 1704, 'isc1': 1725, 'isc2': 1735, 'irq_selrow': 1757, 'isr1': 1774, 'isr2': 1792, 'irq_gray': 1797, 'ig1': 1803, 'ig2': 1814, 'ig3': 1841, 'ig4': 1851, 'irq_load': 1869, 'il1': 1872, 'il2': 1893, 'irq_commit': 1909, 'ic1': 1912, 'ic2': 1935, 'e_irq': 1950, 'irq_none': 1994, 'resume_load': 1997, 'rl00': 2022, 'rl0': 2026, 'rl1': 2042, 'e_resume': 2049, 'rt1': 2064, 'resume_commit': 2090, 'rc_on1': 2124, 'rc_off': 2197, 'rc_clr': 2207, 'rc_done': 2210, 'gset': 2212, 'gs1': 2222, 'par_gray': 2233, 'eng_par_load': 2267, 'pl_ecp': 2310, 'pl_epp': 2319, 'pl_g': 2326, 'e_par': 2331, 'ep1': 2345, 'ep2': 2377, 'ep9': 2384, 'e_par_commit': 2406, 'epc2': 2426, 'epc1': 2433, 'e_defaults': 2436, 'e_alarm_load': 2463, 'ald0': 2482, 'al1': 2507, 'al2': 2521, 'al3': 2530, 'al_bad': 2545, 'al4': 2550, 'e_alarm_commit': 2567, 'tobcd': 2617, 'alarm_set': 2625, 'alarm_clear': 2801, 'curpage': 2848, 'state': 2849, 'par_act': 2850, 'res_keep': 2851, 'res_valid': 2852, 'arg': 2853, 'a_year': 2855, 'a_mon': 2857, 'a_day': 2858, 'a_hour': 2859, 'a_min': 2860, 'a_sec': 2861, 'b_cen': 2862, 'b_yy': 2863, 'b_mon': 2864, 'b_day': 2865, 'b_hour': 2866, 'b_min': 2867, 'b_sec': 2868, 'digtab': 2869},
+         code=bytes.fromhex("""
+             9c 1e 06 56 57 52 55 0e 1f a3 25 0b ba 00 50 8e c2 fc e8 ee 02 5d 5a 5f 5e 07 1f 9d cb 9c 1e 06
+             56 57 52 55 0e 1f a3 25 0b ba 00 50 8e c2 fc e8 ed 03 5d 5a 5f 5e 07 1f 9d cb 9c 1e 06 56 57 52
+             55 0e 1f a3 25 0b ba 00 50 8e c2 fc e8 0f 05 5d 5a 5f 5e 07 1f 9d cb 9c 1e 06 56 57 52 55 0e 1f
+             a3 25 0b ba 00 50 8e c2 fc e8 6f 06 5d 5a 5f 5e 07 1f 9d cb 9c 1e 06 56 57 52 55 0e 1f a3 25 0b
+             ba 00 50 8e c2 fc e8 9d 06 5d 5a 5f 5e 07 1f 9d cb 9c 1e 06 56 57 52 55 0e 1f a3 25 0b ba 00 50
+             8e c2 fc e8 9e 06 5d 5a 5f 5e 07 1f 9d cb 9c 1e 06 56 57 52 55 0e 1f a3 25 0b ba 00 50 8e c2 fc
+             e8 fe 04 5d 5a 5f 5e 07 1f 9d cb 9c 1e 06 56 57 52 55 0e 1f a3 25 0b ba 00 50 8e c2 fc e8 7f 06
+             5d 5a 5f 5e 07 1f 9d cb 9c 1e 06 56 57 52 55 0e 1f a3 25 0b ba 00 50 8e c2 fc e8 ca 06 5d 5a 5f
+             5e 07 1f 9d cb b8 80 53 9a 02 00 23 5f c3 3c 80 73 0c 9c fa e6 70 eb 00 eb 00 e4 71 9d c3 24 7f
+             9c fa e6 74 eb 00 eb 00 e4 76 9d c3 50 53 51 52 89 c2 80 fa 80 73 15 9c fa 88 d0 e6 70 eb 00 eb
+             00 88 f0 e6 71 eb 00 eb 00 9d eb 14 88 d5 88 f1 bb 01 83 e8 af ff 88 d5 88 f1 bb 02 83 e8 a5 ff
+             5a 59 5b 58 c3 50 51 52 88 c2 e8 a1 ff 88 c1 88 d8 f6 d0 20 c8 08 f8 38 c8 74 07 88 c4 88 d0 e8
+             aa ff 5a 59 58 c3 51 56 be 35 0b 31 c9 3b 04 74 0b 83 c6 02 41 83 f9 0a 72 f3 31 c9 88 c8 5e 59
+             c3 53 0f b6 d8 d1 e3 8b 87 35 0b 5b c3 50 51 30 e4 b1 0a f6 f1 88 e1 e8 e7 ff 26 89 05 26 80 4d
+             0b 01 88 c8 e8 da ff 26 89 45 0c 26 80 4d 17 01 59 58 c3 51 26 8b 05 e8 ac ff b1 0a f6 e1 88 c1
+             26 8b 45 0c e8 9f ff 00 c8 59 c3 0f b6 1e 20 0b d1 e3 8b b7 40 0c 85 f6 75 02 f9 c3 f8 c3 ac 3c
+             01 74 0e 3c 02 74 15 3c 03 74 16 3c 04 74 17 f9 c3 0f b6 44 02 83 c6 05 01 c6 f8 c3 83 c6 05 f8
+             c3 83 c6 03 f8 c3 83 c6 06 f8 c3 50 88 c4 e8 ba ff 72 13 80 3c 00 74 0d 38 24 75 04 46 f8 eb 06
+             e8 bb ff 73 ee f9 58 c3 60 a2 20 0b e8 9c ff 0f 82 9d 00 ac 3c 01 74 14 3c 02 74 4e 3c 03 74 07
+             3c 04 74 68 e9 89 00 83 c6 03 eb e7 ac 88 c2 ac 88 c6 0f b6 0c 46 ad 89 c7 88 d0 e8 90 fe 20 f0
+             31 db 39 cb 73 07 3a 00 74 05 43 eb f5 31 db 31 d2 b8 5b 3b 39 da 75 03 b8 d7 3a 26 89 05 83 c7
+             0c 42 39 ca 72 eb 01 ce eb a9 ac 88 c2 ac 88 c6 ac 88 c3 ad 89 c7 88 d0 e8 53 fe 20 f0 38 d8 b8
+             63 3c 75 03 b8 df 3b 26 89 05 eb 87 ac 88 c2 ac ac 88 c6 ad 89 c7 ac 88 d0 e8 32 fe a8 80 74 02
+             30 c0 24 7f 38 f0 76 02 88 f0 e8 c0 fe e9 63 ff a0 20 0b 3c 10 75 03 e8 13 02 3c 06 75 03 e8 8c
+             02 61 c3 60 a0 25 0b a2 20 0b 3c 10 75 06 e8 24 02 e9 07 01 3c 06 75 06 e8 cf 02 e9 fd 00 e8 ca
+             fe 0f 82 f6 00 ac 3c 01 74 13 3c 02 74 71 3c 03 0f 84 ab 00 3c 04 0f 84 c3 00 e9 de 00 ac 88 c2
+             ac 88 c6 0f b6 0c 46 ad 89 c7 31 db 26 81 3d d7 3a 74 0a 83 c7 0c 43 39 cb 72 f1 31 db 80 fa 72
+             74 0c 80 fa 70 75 2b 51 b6 01 88 d9 eb 07 51 b6 0a b1 02 28 d9 88 0e 21 0b 88 f5 bb 01 86 e8 84
+             fd 88 f5 8a 0e 21 0b bb 02 83 e8 78 fd 59 01 ce eb 93 8a 38 88 f3 88 d0 e8 ca fd 01 ce eb 86 ac
+             88 c2 ac 88 c6 ac 88 c3 ad 89 c7 c6 06 21 0b 00 26 81 3d df 3b 75 05 c6 06 21 0b 01 80 fa 72 75
+             27 b5 02 8a 0e 21 0b bb 01 88 e8 38 fd b5 02 8a 0e 21 0b bb 02 83 e8 2c fd 83 c6 04 e9 46 ff ac
+             88 c2 ac 88 c6 ac 88 c3 88 df 80 3e 21 0b 00 75 02 30 f7 88 f3 88 d0 e8 6b fd e9 28 ff ac 88 c2
+             ac ac ad 89 c7 ac e8 ca fd 88 c7 84 ff 75 02 b7 80 b3 ff 88 d0 e8 4d fd e9 0a ff 61 31 c9 c3 26
+             8b 1e 16 8f 83 eb 60 88 1e 20 0b b0 04 e8 fb fd 72 33 ac ac 88 c2 ac 88 c6 ad 89 c7 e8 94 fd 83
+             3e 25 0b 01 75 0c 38 f0 73 04 fe c0 eb 0e 88 d0 eb 0a 38 d0 76 04 fe c8 eb 02 88 f0 e8 4e fd 89
+             fb b9 02 00 c3 31 c9 c3 50 53 51 52 88 e6 0f b6 d8 b0 24 f6 e3 89 c3 81 c3 88 82 31 c9 b8 5b 3b
+             38 f1 75 03 b8 d7 3a 26 89 07 26 80 4f 0b 01 83 c3 0c 41 83 f9 03 72 e5 5a 59 5b 58 c3 53 51 0f
+             b6 d8 b0 24 f6 e3 89 c3 81 c3 88 82 31 c9 26 81 3f d7 3a 74 0b 83 c3 0c 41 83 f9 03 72 f0 31 c9
+             88 c8 59 5b c3 50 53 51 52 31 d2 b0 01 28 d0 e8 cb ff 88 c6 31 c9 88 c8 d0 e0 00 d0 b3 0c f6 e3
+             89 c3 81 c3 d0 82 38 ce 75 07 26 80 4f 0b 05 eb 0a 26 80 67 0b fb 26 80 4f 0b 01 41 83 f9 02 72
+             d5 fe c2 80 fa 02 72 c3 5a 59 5b 58 c3 60 31 c9 b0 95 00 c8 e8 f7 fb b4 02 a8 80 74 08 b4 01 a8
+             40 74 02 b4 00 88 c8 e8 3e ff 41 83 f9 02 72 e0 e8 92 ff 61 c3 60 31 c9 88 c8 e8 60 ff b3 c0 b7
+             c0 3c 00 74 0a b7 80 3c 01 74 04 b3 80 b7 00 b0 95 00 c8 e8 0f fc 41 83 f9 02 72 dc 61 c3 a1 25
+             0b b3 0c f6 e3 89 c3 81 c3 d0 82 26 f6 47 0b 04 75 18 a1 25 0b 89 c2 24 01 d1 ea 88 d4 e8 e8 fe
+             e8 42 ff bb 88 82 b9 0c 00 c3 31 c9 c3 80 3e 24 0b 00 74 16 c6 06 24 0b 00 b8 63 3c 80 3e 23 0b
+             00 74 03 b8 df 3b 26 a3 08 82 26 81 3e 08 82 df 3b 75 07 26 80 26 1f 82 fb c3 26 80 0e 1f 82 04
+             c3 b8 df 3b 26 81 3e 08 82 df 3b 75 03 b8 63 3c 26 a3 08 82 26 80 0e 13 82 01 26 80 0e 1f 82 01
+             e8 aa ff bb 08 82 b9 02 00 c3 60 b0 a1 e8 1e fb 88 c2 b0 63 e8 17 fb 88 c6 26 81 3e 08 82 df 3b
+             75 53 f6 c2 04 75 05 f6 c6 80 74 56 80 e6 7f 80 fe 01 72 4e 80 fe 0c 77 49 b0 62 e8 f0 fa 30 e4
+             05 6c 07 a3 27 0b b0 63 e8 e3 fa 24 7f a2 29 0b b0 64 e8 d9 fa a2 2a 0b b0 65 e8 d1 fa a2 2b 0b
+             b0 66 e8 c9 fa a2 2c 0b b0 67 e8 c1 fa a2 2d 0b e8 ae 01 eb 0d f6 c2 04 74 05 f6 c6 80 75 03 e8
+             4f 02 61 c3 84 c0 74 06 26 80 4f 0b 05 c3 26 80 67 0b fb 26 80 4f 0b 01 c3 a0 22 0b bb 22 81 e8
+             e2 ff bb 2e 81 e8 dc ff b0 01 32 06 22 0b bb 6a 81 e8 d0 ff bb 76 81 e8 ca ff c3 60 b0 94 e8 6d
+             fa c0 e8 02 24 03 c6 06 22 0b 01 26 c7 06 ce 80 5b 3b 26 c7 06 a6 81 5b 3b 3c 03 74 12 3c 02 74
+             05 c6 06 22 0b 00 26 c7 06 ce 80 d7 3a eb 07 26 c7 06 a6 81 d7 3a e8 a0 ff 61 c3 a1 25 0b 3c 00
+             75 07 c6 06 22 0b 00 eb 27 c6 06 22 0b 01 26 c7 06 ce 80 5b 3b 26 c7 06 a6 81 5b 3b 3c 02 75 09
+             26 c7 06 ce 80 d7 3a eb 07 26 c7 06 a6 81 d7 3a 26 80 0e d9 80 01 26 80 0e b1 81 01 e8 5a ff bb
+             ce 80 b9 13 00 c3 80 3e 22 0b 00 74 14 b7 08 26 81 3e ce 80 d7 3a 74 02 b7 0c b3 0c b0 94 e8 24
+             fa 31 c9 c3 bb ff 0c b0 d8 e8 19 fa bb ff 80 b0 d9 e8 11 fa bb ff 80 b0 dc e8 09 fa 31 c9 c3 c6
+             06 23 0b 00 26 81 3e 08 82 df 3b 75 05 c6 06 23 0b 01 c6 06 24 0b 01 b0 63 e8 92 f9 24 7f 3c 01
+             72 2f 3c 0c 77 2b be b4 14 31 c9 b0 62 00 c8 e8 7c f9 80 f9 01 75 02 24 7f 30 e4 84 c9 75 03 05
+             6c 07 26 89 04 83 c6 0b 41 83 f9 06 72 dd 31 c9 c3 be b4 14 31 c9 26 c7 04 ff ff 83 c6 0b 41 83
+             f9 06 72 f2 31 c9 c3 be b4 14 26 8b 04 a3 27 0b 26 8a 44 0b a2 29 0b 26 8a 44 16 a2 2a 0b 26 8a
+             44 21 a2 2b 0b 26 8a 44 2c a2 2c 0b 26 8a 44 37 a2 2d 0b e8 0b 00 31 c9 c3 d4 0a c0 e4 04 08 e0
+             c3 60 a1 27 0b b1 64 f6 f1 88 e3 e8 eb ff a2 2e 0b 88 d8 e8 e3 ff a2 2f 0b a0 29 0b e8 da ff a2
+             30 0b a0 2a 0b e8 d1 ff a2 31 0b a0 2b 0b e8 c8 ff a2 32 0b a0 2c 0b e8 bf ff a2 33 0b a0 2d 0b
+             e8 b6 ff a2 34 0b 0f b6 36 2e 0b 0f b6 3e 2f 0b 8a 2e 30 0b 8a 0e 31 0b bb 12 0b e8 a7 f8 0f b6
+             36 34 0b 0f b6 3e 2f 0b 8a 2e 32 0b 8a 0e 33 0b bb 12 09 e8 8f f8 b5 02 8a 0e 33 0b bb 12 06 e8
+             83 f8 b5 02 8a 0e 33 0b bb 02 07 e8 77 f8 b5 02 8a 0e 33 0b bb 02 83 e8 6b f8 b5 0a 8a 0e 33 0b
+             bb 00 86 e8 5f f8 b9 01 0a bb 01 86 e8 56 f8 61 c3 60 31 c9 31 f6 bb 26 06 e8 49 f8 31 c9 bb 00
+             07 e8 41 f8 31 c9 bb 02 83 e8 39 f8 b9 00 0a bb 00 86 e8 30 f8 b9 01 0a bb 01 86 e8 27 f8 61 c3
+             00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 2d 4f 67 4f 9f 4f d7 4f 0f 50 47
+             50 7f 50 b7 50 ef 50 27 51 90 90 90 90 90 90 90
+         """)),
+    dict(src='par.S', addr=36712,
+         defs={'FT_ALARM_COMMIT': 32, 'FT_ALARM_LOAD': 28, 'FT_COMMIT': 0, 'FT_DEFAULTS': 20, 'FT_IRQ': 8, 'FT_PAR': 12, 'FT_PAR_COMMIT': 16, 'FT_RESUME': 24, 'FT_SPIN': 4, 'R_ECP': 32974, 'R_EPP': 33190, 'V1_FCALL': 37880},
+         syms={'h_ecp': 36712, 'h_epp': 36721, 'h_bi': 36730, 'h_uni': 36741},
+         code=bytes.fromhex("""
+             b8 02 00 be 0c 00 e9 87 04 b8 03 00 be 0c 00 e9 7e 04 e8 28 81 31 c0 be 0c 00 e9 73 04 e8 40 81
+             31 c0 be 0c 00 e9 68 04 90 90 90 90 90 90 90 90
+         """)),
+    dict(src='hook.S', addr=0,
+         defs={'ALARM': 36636, 'A_HOST': 41004, 'BACKUP4': 7181, 'B_HOST': 41146, 'C_HOST': 41576, 'DIR': 7837, 'DIR_LEN': 43, 'D_HOST': 40438, 'ENG_INIT': 1160, 'ENG_PAR_LOAD': 2267, 'E_HOST': 40818, 'HOST': 24, 'MODEVAR': 36630, 'MODE_BASE': 96, 'MODE_LAST': 127, 'ORIG1': 3232, 'ORIG3': 6560, 'ORIG5': 4136, 'ORIG6': 5064, 'ORIG_TBL': 7142, 'OURS1': 3684, 'OURS5': 4600, 'OURS6': 5812, 'RESTORE3': 512, 'SEL': 38420, 'SEL_LEN': 34, 'V1_LEN': 452, 'V1_OFF': 37694, 'V3_LEN': 582, 'V3_OFF': 33256, 'V4_LEN': 656, 'V4_OFF': 35974, 'V5_LEN': 464, 'V5_OFF': 36712, 'V6_LEN': 748, 'V6_OFF': 35224},
+         syms={'hook': 0, 'n0': 59, 'w1': 68, 'nosel': 120, 'w6': 128, 'w5': 167, 'nopar': 205, 'w4': 237, 'n4': 239, 'v4back': 288, 'v4copy': 294, 'v4done': 299, 'n3': 310, 'v3copy': 344, 'v3done': 361, 't7': 387, 'done': 427, 'owner1': 438, 'owner3': 439, 'owner4': 440, 'owner5': 441, 'owner6': 442, 'restore3': 512},
+         code=bytes.fromhex("""
+             9c 50 53 51 52 56 57 55 1e 06 c7 06 42 01 ff 00 c7 06 44 01 00 00 8b 16 40 01 0e 1f b8 00 50 8e
+             c0 26 8b 1e 16 8f fc 31 ed 83 fa 18 75 0d 83 fb 60 72 08 83 fb 7f 77 03 bd 01 00 b1 01 83 fa 14
+             75 02 30 c9 38 0e b6 01 74 18 88 0e b6 01 be a0 0c 84 c9 74 03 be 64 0e bf 3e 93 51 b9 c4 01 f3
+             a4 59 83 fa 00 75 11 bf 14 96 b9 22 00 30 c0 f3 aa 26 c7 06 1c 8f 00 00 30 c9 85 ed 74 02 b1 01
+             38 0e ba 01 74 18 88 0e ba 01 be c8 13 84 c9 74 03 be b4 16 bf 98 89 51 b9 ec 02 f3 a4 59 30 c9
+             83 fa 0a 75 02 b1 01 38 0e b9 01 74 18 88 0e b9 01 be 28 10 84 c9 74 03 be f8 11 bf 68 8f 51 b9
+             d0 01 f3 a4 59 83 fa 0a 75 03 e8 0e 08 30 c9 83 fa 01 74 19 83 fa 08 74 14 83 fa 09 74 0f 83 fa
+             0a 74 0a 83 fa 0c 74 05 83 fa 0d 75 02 b1 01 3a 0e b8 01 74 36 88 0e b8 01 84 c9 74 23 b8 00 50
+             8e d8 0e 07 be 86 8c bf 0d 1c b9 90 02 f3 a4 0e 1f b8 00 50 8e c0 be 9d 1e 8b 4c 02 8b 34 eb 06
+             be 0d 1c b9 90 02 bf 86 8c f3 a4 31 c0 85 ed 74 05 89 d8 83 e8 5f 3a 06 b7 01 74 2d a2 b7 01 be
+             a0 19 b9 46 02 84 c0 74 0f 48 b1 2b f6 e1 05 9d 1e 89 c6 8b 4c 02 8b 34 bf e8 81 f3 a4 a0 b7 01
+             84 c0 74 05 fe c8 e8 1f 03 83 fa 18 75 3d be e6 1b 85 ed 74 0e 89 d8 83 e8 60 b1 2b f6 e1 05 a1
+             1e 89 c6 bf 68 a2 b9 10 00 f3 a4 bf 2c a0 b9 04 00 f3 a4 bf ba a0 b9 04 00 f3 a4 bf f6 9d b9 07
+             00 f3 a4 bf 72 9f b9 08 00 f3 a4 07 1f 5d 5f 5e 5a 59 5b 58 9d cb 00 00 00 00 00 00 00 00 00 00
+             00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+             00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+             9c 50 51 56 57 1e 06 0e 1f b8 00 50 8e c0 fc be a0 19 bf e8 81 b9 46 02 f3 a4 c6 06 b7 01 00 07
+             1f 5f 5e 59 58 9d cb 90 90 90 90 90 90 90 90 90
+         """)),
+]
+
+
 def goto_screen(n, set_13e=None):
     """Near code like the Config icon handler of the original (used by the Config -> Custom icon)."""
     def build(at):
@@ -135,15 +380,6 @@ def goto_screen(n, set_13e=None):
         c += b'\xe9' + rel(0xC15C, at + len(c) + 3)
         return bytes(c)
     return build
-
-
-def assemble_hook(syms):
-    with tempfile.TemporaryDirectory() as t:
-        o, bn = os.path.join(t, 'h.o'), os.path.join(t, 'h.bin')
-        cmd = ['as', '-o', o] + [f'--defsym={k}={v}' for k, v in syms.items()] + [os.path.join(HERE, 'hook.S')]
-        subprocess.check_call(cmd)
-        subprocess.check_call(['objcopy', '-O', 'binary', '-j', '.text', o, bn])
-        return open(bn, 'rb').read()
 
 
 # ---------------------------------------------------------------- page specs (UI mock-up of the Config tree)
@@ -550,9 +786,35 @@ def build_parallel(es, es_orig, v5, v1_fcall, ft_syms):
         es[a_] = 7
 
 
+HOOK_SITE = 0xC16D        # draw routine: original 'mov [0142h],0FFh ; mov [0144h],0' -> 'call far BLOB_SEG:0000' (our hook)
+HOOK_ORIG = bytes.fromhex('c7064201ff00c70644010000')
+
+
+def menu_state(bios):
+    """('none' | 'patched' | 'unknown', detail): is the Easy-Setup menu patch in the image?"""
+    try:
+        es = lzw_dec(bytes(bios[STUB_END:0x20000]))[0]
+    except Exception:
+        return 'unknown', 'cannot unpack Easy-Setup'
+    site = bytes(es[HOOK_SITE:HOOK_SITE + 12])
+    if site == HOOK_ORIG:
+        return 'none', ''
+    if site[:5] == b'\x9a\x00\x00' + BLOB_SEG.to_bytes(2, 'little') and site[5:] == b'\x90' * 7:
+        return 'patched', ''
+    return 'unknown', 'hook site differs'
+
+
 def main(src, dst):
     bios = bytearray(open(src, 'rb').read())
-    assert len(bios) == 0x40000
+    if len(bios) != 0x40000:
+        sys.exit('not patched: %s is not 256KB' % src)
+    state, detail = menu_state(bios)
+    if state == 'patched':
+        open(dst, 'wb').write(bios)
+        print('already patched %s -> %s' % (src, dst))
+        return
+    if state != 'none':
+        sys.exit('not patched: ' + detail)
     es, _ = lzw_dec(bytes(bios[STUB_END:0x20000]))
     es = bytearray(es)
     es_orig = bytes(es)
@@ -730,12 +992,26 @@ def main(src, dst):
     low[0x1FFFF] = (-sum(low)) & 0xFF
     bios[:0x20000] = low
     open(dst, 'wb').write(bios)
-    big = max(pages, key=lambda p: p[2])
-    print('RES_FIRST 0x%X IRQ_FIRST 0x%X' % (info['res_first'], info['irq_first']))
-    print('V1 %d/%d  V5 %d/%d  V6 %d/%d  P2 %d/%d  P3 %d/%d  %d pages (largest %d/%d bytes), hook %d, engine %d/%d, blob %d bytes, stream ends 0x%X'
-          % (v1.cur, v1.len, v5.cur, v5.len, v6.cur, v6.len, p2.cur, p2.len, p3.cur, p3.len, NPAGES, big[2], v3.len,
-             len(hook), len(ecode), BIND_DIR_OFF - ENG_OFF, len(blob), STUB_END + len(comp)))
+    print('patched %s -> %s' % (src, dst))
+    if os.environ.get('PS2MENU_VERBOSE'):
+        big = max(pages, key=lambda p: p[2])
+        print('RES_FIRST 0x%X IRQ_FIRST 0x%X' % (info['res_first'], info['irq_first']))
+        print('V1 %d/%d  V5 %d/%d  V6 %d/%d  P2 %d/%d  P3 %d/%d  %d pages (largest %d/%d bytes), hook %d, engine %d/%d, blob %d bytes, stream ends 0x%X'
+              % (v1.cur, v1.len, v5.cur, v5.len, v6.cur, v6.len, p2.cur, p2.len, p3.cur, p3.len, NPAGES, big[2], v3.len,
+                 len(hook), len(ecode), BIND_DIR_OFF - ENG_OFF, len(blob), STUB_END + len(comp)))
 
 
 if __name__ == '__main__':
-    main(sys.argv[1], sys.argv[2])
+    if sys.argv[1:2] == ['--check'] and len(sys.argv) == 3:
+        data = open(sys.argv[2], 'rb').read()
+        st, det = menu_state(data) if len(data) == 0x40000 else ('unknown', 'not 256KB')
+        print({'none': 'not patched', 'patched': 'patched', 'unknown': 'unknown: ' + det}[st])
+        sys.exit({'none': 1, 'patched': 0, 'unknown': 2}[st])
+    if len(sys.argv) != 3:
+        sys.exit('usage: pc110_ps2menupatch.py <in.bin> <out.bin> | --check <in.bin>')
+    try:
+        main(sys.argv[1], sys.argv[2])
+    except AssertionError as e:
+        import traceback
+        line = traceback.extract_tb(e.__traceback__)[-1].lineno
+        sys.exit('not patched: unexpected input (check failed at line %d%s)' % (line, ': %s' % e if str(e) else ''))

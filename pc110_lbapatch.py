@@ -1,11 +1,14 @@
 """Build a BIOS image with the INT 13h extensions (28-bit LBA) front handler.
 
-usage: PATH=/d/msys64/ucrt64/bin:$PATH python tools/pc110_lbapatch.py <in.bin> <out.bin>
- - assembles tools/lba28.S at F000:FH_OFF (free area, 0xCC filled)
+usage: python pc110_lbapatch.py <in.bin> <out.bin>      (stand-alone: needs only Python)
+ - puts the code of tools/lba28.S at F000:FH_OFF (free area, 0xCC filled)
  - patches the two places that set the INT 13h vector so that they point to FH
      F000:D04C  (file 0x3D04C)  main driver   mov es:[4Ch], 0D2D7h
      F000:94C8  (file 0x394C8)  PCMCIA driver mov ax, 952Ah   (card registration)
  - re-balances the F000 checksum (0x3FFFF)
+ - says whether the input already has the patch ("patched" or not) and refuses to patch twice
+
+usage: python pc110_lbapatch.py --check <in.bin>     prints the state; exit code 0 = patched, 1 = not patched, 2 = other
 """
 import os
 import subprocess
@@ -18,6 +21,63 @@ FH_OFF = int(os.environ.get('LBA_OFF', '0x300'), 0)
 AREA_END = 0x1F00           # F000:0080-1EFF is the 0xCC filler
 PATCH_MAIN = 0x3D04C        # imm16 = D2D7
 PATCH_CARD = 0x394C8        # imm16 = 952A
+
+# The machine code of tools/lba28.S assembled for F000:0300 (1584 bytes), embedded as plain bytes: this file is stand-alone,
+# only Python is needed.  Set LBA_SRC / LBA_DEFS / LBA_OFF to assemble tools/lba28.S (or another source) instead (GNU as /
+# objcopy / objdump / nm of msys2 ucrt64 on PATH).  After changing lba28.S, `python pc110_lbapatch.py --print-code` prints a
+# new FH_CODE block to paste here.
+FH_CODE = bytes.fromhex("""
+    80 fa 80 72 77 80 fc 41 73 1d 80 fc 02 74 11 80 fc 03 74 0c 80 fc 04 74 07 80 fc 08 74 02 eb 5c
+    e8 15 00 73 57 eb 60 80 fc 48 77 50 80 fc 45 74 4b 80 fc 46 74 46 eb 4f 50 53 51 06 e8 24 00 73
+    05 e8 49 d7 eb 03 e8 dc 98 26 8a 47 02 26 8a 4f 04 30 e4 d3 e0 3d 00 01 73 03 f8 eb 01 f9 07 59
+    5b 58 c3 e8 9d 8f 72 13 06 e8 5c 9a 72 0b 26 83 3e 97 00 00 74 03 07 f8 c3 07 f9 c3 e8 e4 ff 73
+    03 e9 53 cf e9 a3 91 1e 06 60 83 ec 28 89 e5 fc 16 07 89 e7 b9 14 00 31 c0 f3 ab 81 7e 3c 47 bb
+    75 11 81 7e 3e 00 f0 75 0a 81 66 40 d5 08 81 4e 40 02 02 8b 46 36 f7 46 40 00 02 74 01 fb 80 fc
+    02 0f 84 89 02 80 fc 03 0f 84 88 02 80 fc 04 0f 84 87 02 80 fc 08 0f 84 44 02 80 fc 41 74 60 80
+    fc 42 0f 84 04 01 80 fc 43 0f 84 03 01 80 fc 44 0f 84 0b 01 80 fc 47 0f 84 0a 01 eb 6b 88 46 37
+    bb 40 00 8e c3 26 a2 74 00 83 66 40 fe 84 c0 74 04 83 4e 40 01 83 c4 28 61 07 1f cf c6 46 37 21
+    bb 40 00 8e c3 26 c6 06 74 00 00 83 66 40 fe 83 c4 28 61 07 1f cf b0 01 eb c3 8a 46 05 eb be 81
+    7e 30 aa 55 75 f0 e8 e1 02 72 eb e8 c1 03 9c e8 83 03 9d 72 e1 f7 46 16 00 02 74 da c7 46 30 55
+    aa c7 46 34 01 00 eb b4 e8 bf 02 72 c9 e8 9f 03 9c e8 61 03 9d 72 bf f7 46 16 00 02 74 b8 8b 5e
+    2a 8b 0f 83 f9 1a 72 ae b8 1a 00 83 f9 1e 72 03 b8 1e 00 89 07 c7 47 02 02 00 8b 46 0a 89 47 04
+    c7 47 06 00 00 8b 46 0e 89 47 08 c7 47 0a 00 00 8b 46 14 89 47 0c c7 47 0e 00 00 8b 46 18 89 47
+    10 8b 46 1a 89 47 12 c7 47 14 00 00 c7 47 16 00 00 c7 47 18 00 02 83 f9 1e 72 0a c7 47 1a ff ff
+    c7 47 1c ff ff 30 c0 e9 13 ff c6 46 06 20 eb 19 8a 46 36 3c 02 0f 83 3d ff c6 46 06 30 eb 0a c6
+    46 06 40 eb 04 c6 46 06 00 e8 1e 02 0f 82 26 ff 8b 5e 2a 80 3f 10 0f 82 1c ff 8b 4f 02 85 c9 0f
+    84 13 ff 83 f9 7f 0f 87 0c ff 89 4e 20 8b 47 0c 0b 47 0e 0f 85 ff fe 8b 47 08 8b 57 0a 89 46 1c
+    89 56 1e 01 c8 83 d2 00 0f 82 ea fe 81 fa 00 10 0f 87 e2 fe 72 06 85 c0 0f 85 da fe 89 46 24 89
+    56 26 e8 aa 02 9c e8 6c 02 9d 0f 82 c8 fe f7 46 16 00 02 0f 84 bf fe 8b 46 26 3b 46 1a 77 0c 72
+    0f 8b 46 24 3b 46 18 77 02 eb 05 b0 04 e9 6d fe 8b 5e 2a 8b 4f 02 8a 46 06 24 20 74 20 8b 47 04
+    8b 57 06 89 46 24 89 56 26 21 d0 83 f8 ff 0f 84 84 fe 89 c8 c1 e0 09 48 03 46 24 72 28 80 7e 06
+    00 74 1d e8 b4 02 9c e8 0b 02 9d 8e 5e 3a 8b 5e 2a 8b 46 22 89 47 02 0f 82 5f fe 30 c0 e9 1d fe
+    30 c0 e9 18 fe b0 09 e9 13 fe 8a 56 32 e8 73 fd 73 03 e9 98 d4 e9 2d 96 51 52 26 8b 07 3d 00 40
+    76 03 b8 00 40 26 8a 4f 02 30 ed f7 e1 b9 ff 00 f7 f1 48 3d ff 03 76 03 b8 ff 03 5a 59 c3 e8 c9
+    ff e8 d4 ff 88 c5 25 00 03 c1 e8 02 26 0a 47 0e 88 c1 89 4e 34 b8 40 00 8e c0 26 8a 16 75 00 b6
+    fe 89 56 32 c7 46 36 00 00 30 c0 e9 af fd c6 46 06 20 eb 0a c6 46 06 30 eb 04 c6 46 06 40 e8 c9
+    00 0f 82 d1 fd e8 82 ff 26 8a 47 0e 88 46 08 e8 86 ff 89 46 0a 8b 4e 34 88 c8 24 3f 0f 84 a5 00
+    3a 46 08 0f 87 9e 00 88 46 0c 88 e8 88 cc c0 ec 06 3b 46 0a 0f 87 8d 00 8b 56 32 80 fe fe 0f 87
+    94 fd 88 76 0d bb ff 00 f7 e3 8a 5e 0d 30 ff 01 d8 83 d2 00 8a 5e 08 89 d7 f7 e3 89 d6 50 89 f8
+    f7 e3 01 f0 89 c2 58 8a 5e 0c fe cb 30 ff 01 d8 83 d2 00 89 46 1c 89 56 1e 8a 46 36 84 c0 0f 84
+    54 fd 3c 7f 0f 87 4e fd 30 e4 89 46 20 89 c1 8b 46 30 89 46 24 8b 46 38 89 46 26 80 7e 06 40 74
+    0d 89 c8 c1 e0 09 48 03 46 24 0f 82 d7 fe e8 69 01 9c e8 c0 00 9d 8b 46 22 88 46 36 0f 82 1a fd
+    30 c0 e9 d8 fc b0 04 e9 d3 fc 06 6a 40 07 88 d0 24 7f 26 3a 06 75 00 07 73 48 e8 26 fc 73 16 c7
+    46 00 f0 01 c7 46 02 f6 03 88 d0 24 01 c0 e0 04 88 46 04 f8 c3 06 e8 6f 96 72 26 26 a1 97 00 07
+    89 46 00 ba 76 03 3d 70 01 74 0d ba f6 03 3d f0 01 74 05 89 c2 83 c2 0e 89 56 02 c6 46 04 00 f8
+    c3 07 f9 c3 51 56 be 40 00 31 c9 ec 88 c4 20 dc 38 fc 74 0d e2 f5 4e 75 f0 c6 46 05 80 5e 59 f9
+    c3 5e 59 f8 c3 8b 56 00 83 c2 07 b3 80 30 ff eb d3 8b 56 00 83 c2 07 b3 c0 b7 40 eb c7 8b 56 02
+    ec ec ec ec c3 8b 56 00 83 c2 06 ee eb ef 8b 56 02 b0 0a ee c3 06 6a 40 07 26 a0 76 00 07 24 0f
+    0c 08 8b 56 02 ee c3 a8 21 75 02 f8 c3 a8 20 74 06 c6 46 05 cc f9 c3 8b 56 00 42 ec b4 10 a8 40
+    75 08 b4 04 a8 14 75 02 b4 20 88 66 05 f9 c3 e8 bc ff e8 90 ff 72 5d b0 a0 0a 46 04 e8 a6 ff e8
+    8f ff 72 50 8b 56 00 83 c2 07 b0 ec ee e8 8d ff e8 72 ff 72 3f a8 01 75 04 a8 08 75 06 c6 46 05
+    01 f9 c3 16 07 8d 7e 08 8b 56 00 b9 07 00 f3 6d b9 2a 00 e8 20 00 ed 89 46 16 b9 0a 00 e8 16 00
+    ed 89 46 18 ed 89 46 1a b9 c2 00 e8 08 00 83 c2 07 ec f8 c3 f9 c3 ed e2 fd c3 c7 46 22 00 00 e8
+    4c ff e8 20 ff 0f 82 99 00 8a 46 1f 24 0f 0c e0 0a 46 04 e8 2f ff e8 18 ff 0f 82 85 00 8b 56 00
+    83 c2 02 8a 46 20 ee 42 8a 46 1c ee 42 8a 46 1d ee 42 8a 46 1e ee 83 c2 02 8a 46 06 ee e8 fd fe
+    80 7e 06 40 74 46 e8 dc fe 72 57 e8 19 ff 72 52 a8 08 74 4a 8b 56 00 b9 00 01 80 7e 06 20 75 0a
+    c4 7e 24 f3 6d 89 7e 24 eb 08 c5 76 24 f3 6f 89 76 24 ff 46 22 ff 4e 20 75 cc 80 7e 06 30 75 0a
+    e8 a2 fe 72 1d e8 df fe 72 18 f8 c3 e8 96 fe 72 11 e8 d3 fe 72 0c 8b 46 20 89 46 22 f8 c3 c6 46
+    05 20 f9 c3 90 90 90 90 90 90 90 90 90 90 90 90
+""")
 
 
 def asm_at(src, addr, defs=()):
@@ -47,27 +107,69 @@ def asm_at(src, addr, defs=()):
         return bytes(code), sym
 
 
+def lba_state(b, code):
+    """(state, detail): is the LBA28 patch in the image `b`?  state = 'none' | 'patched' | 'other-code' | 'unknown'.
+    The patch = both INT 13h vector sites point to FH (F000:FH_OFF) and the FH area holds the code."""
+    m = int.from_bytes(b[PATCH_MAIN:PATCH_MAIN + 2], 'little')
+    c = int.from_bytes(b[PATCH_CARD:PATCH_CARD + 2], 'little')
+    area = b[F000 + FH_OFF:F000 + FH_OFF + len(code)]
+    if m == 0xD2D7 and c == 0x952A:
+        if all(x == 0xCC for x in b[F000 + FH_OFF:F000 + AREA_END]):
+            return 'none', ''
+        return 'unknown', 'F000:%04X area in use' % FH_OFF
+    if m == FH_OFF and c == FH_OFF:
+        if area == code:
+            return 'patched', ''
+        return 'other-code', '%d bytes differ' % sum(x != y for x, y in zip(area, code))
+    return 'unknown', 'INT 13h sites %04X/%04X' % (m, c)
+
+
 def main():
-    src, dst = sys.argv[1], sys.argv[2]
+    if sys.argv[1:] == ['--print-code']:        # tools/lba28.S -> a new FH_CODE block (needs GNU as)
+        code, sym = asm_at('lba28.S', 0x300, [])
+        assert sym['fh'] == 0x300
+        print('FH_CODE = bytes.fromhex("""')
+        print('\n'.join('    ' + code[i:i + 32].hex(' ') for i in range(0, len(code), 32)))
+        print('""")')
+        return
+    check = sys.argv[1:2] == ['--check']
+    if len(sys.argv) != 3:
+        sys.exit('usage: pc110_lbapatch.py <in.bin> <out.bin> | --check <in.bin>')
+    src = sys.argv[2] if check else sys.argv[1]
     b = bytearray(open(src, 'rb').read())
-    assert len(b) == 0x40000
+    if len(b) != 0x40000:
+        sys.exit('not patched: %s is not 256KB' % src)
     defs = [d for d in os.environ.get('LBA_DEFS', '').split(',') if d]
-    code, sym = asm_at(os.environ.get('LBA_SRC','lba28.S'), FH_OFF, defs)
+    if os.environ.get('LBA_SRC') or defs or 'LBA_OFF' in os.environ:
+        code, sym = asm_at(os.environ.get('LBA_SRC', 'lba28.S'), FH_OFF, defs)      # assemble (needs GNU as)
+    else:
+        code, sym = FH_CODE, {'fh': FH_OFF}                             # the embedded binary
     assert sym['fh'] == FH_OFF, sym
     assert FH_OFF + len(code) <= AREA_END, 'code too large: %d bytes' % len(code)
-    assert all(x == 0xCC for x in b[F000 + FH_OFF:F000 + AREA_END]), 'F000 free area is not free'
-    assert int.from_bytes(b[PATCH_MAIN:PATCH_MAIN + 2], 'little') == 0xD2D7, 'main driver vector site differs'
-    assert int.from_bytes(b[PATCH_CARD:PATCH_CARD + 2], 'little') == 0x952A, 'PCMCIA driver vector site differs'
+
+    state, detail = lba_state(b, code)
+    if check:
+        print({'none': 'not patched', 'patched': 'patched', 'other-code': 'patched (other code: %s)' % detail,
+               'unknown': 'unknown: ' + detail}[state])
+        sys.exit({'none': 1, 'patched': 0, 'other-code': 0, 'unknown': 2}[state])
+    dst = sys.argv[2]
+    if state == 'patched':
+        open(dst, 'wb').write(b)
+        print('already patched %s -> %s' % (src, dst))
+        return
+    if state != 'none':
+        sys.exit('not patched: ' + ('other LBA code already in (%s)' % detail if state == 'other-code' else detail))
+
+    e000 = sum(b[0x20000:0x30000]) % 256
+    low = sum(b[:0x20000]) % 256
     b[F000 + FH_OFF:F000 + FH_OFF + len(code)] = code
     b[PATCH_MAIN:PATCH_MAIN + 2] = FH_OFF.to_bytes(2, 'little')
     b[PATCH_CARD:PATCH_CARD + 2] = FH_OFF.to_bytes(2, 'little')
     b[0x3FFFF] = (-sum(b[F000:0x3FFFF])) & 0xFF
     assert sum(b[F000:]) % 256 == 0
+    assert sum(b[0x20000:0x30000]) % 256 == e000 and sum(b[:0x20000]) % 256 == low
     open(dst, 'wb').write(b)
-    print('FH at F000:%04X, %d bytes (area %d bytes); F000 sum ok; lower128 sum %d; E000 sum %d' % (
-        FH_OFF, len(code), AREA_END - FH_OFF, sum(b[:0x20000]) % 256, sum(b[0x20000:0x30000]) % 256))
-    for k, v in sorted(sym.items(), key=lambda kv: kv[1]):
-        print('  %-14s F000:%04X' % (k, v))
+    print('patched %s -> %s' % (src, dst))
 
 
 if __name__ == '__main__':
