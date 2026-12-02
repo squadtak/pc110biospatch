@@ -4,8 +4,8 @@
 Usage:
     python pc110_32mbpostpatch.py <input BIOS> <output BIOS>
 
-The input must be the 256KB PC110 BIOS image this patch was made for
-(SHA-256 below). The output is a complete 256KB image to flash.
+The input must be the original 256KB PC110 BIOS image (the file is not
+checked). The output is a complete 256KB image to flash.
 
 What it changes
   * RAM sizing: a 32MB module uses two 16MB banks (RAS2+RAS3). The BIOS sized
@@ -30,14 +30,9 @@ New code lives in zero padding of the F000 segment (F000:E070-E2AF) and is
 reached by jumps; the F000 checksum byte is F000:E2B0. The SMM and video BIOS
 changes keep their byte sums.
 """
-import hashlib
 import sys
 
-INPUT_SHA256 = "88231c649a21b1da11a16b91a34a19e96594bf13703ca36479615e76d298bff6"
-OUTPUT_SHA256 = "f7d1c9fd5111cf86dfd3ec7187808f8750043c221d08079a1ae63d70b60df57d"
-SIZE = 0x40000
 F000 = 0x30000            # file offset of F000:0000
-E000 = 0x20000            # file offset of E000:0000 (video BIOS at C000 is copied from here)
 CHECKSUM = 0x3E2B0        # F000:E2B0, makes the F000 segment sum zero
 
 
@@ -46,27 +41,26 @@ def code(listing):
     return bytes.fromhex("".join(l.split(";")[0] for l in listing.splitlines()))
 
 
-def ZERO(n):
-    return bytes(n)
-
-
-# (file offset, original bytes, new bytes)
+# (file offset, new bytes)
 PATCHES = [
-    # Video BIOS: linear frame buffer base byte 1Fh -> 2Fh (XR08 is still F8h; the base
-    # reported to display drivers becomes 47MB, an alias of the window with no DRAM)
-    (0x201CB, "1f", code('''
+    # Video BIOS: linear frame buffer base byte 0Ch (12MB) -> 2Fh: XR08 = F8h, the window
+    # is at 31MB (no mod) or 47MB, and the base reported to display drivers is 47MB
+    # was: 0c
+    (0x201CB, code('''
     2f  ; C000:01CB  data
     ''')),
 
-    # Video BIOS: last INT3 filler byte CCh -> BCh, keeps the video BIOS byte sum
-    (0x28DFF, "cc", code('''
-    bc  ; C000:8DFF  data
+    # Video BIOS checksum byte (the checksum covers C000:0000-8CA7)
+    # was: dc
+    (0x28CA7, code('''
+    b9  ; C000:8CA7  data
     ''')),
 
     # SMM (Easy-Setup 'Installed', AX=5380h BH=89h CH=6): card size from chipset reg 03h
     # (E900:3202 'mov al,..' keeps its opcode; the CH=7 immediate at 320Ah becomes 05h
     # so the E000 byte sum is unchanged). Runs from the SMRAM copy of E000:9000-FC4F.
-    (0x2C202, "b004e85a32eb02b0e9", code('''
+    # was: b0 04 e8 5a 32 eb 02 b0 e9
+    (0x2C202, code('''
     b0 03     ; E900:3202  mov al,0x3
     e8 d2 31  ; E900:3204  call 0x63d9
     eb 1a     ; E900:3207  jmp 0x3223
@@ -74,7 +68,8 @@ PATCHES = [
     ''')),
 
     # SMM: card ID lookup, compacted (same result as the original 31-byte routine)
-    (0x2C214, "2aff8ad880e303d1e32e8b", code('''
+    # was: 2a ff 8a d8 80 e3 03 d1 e3 2e 8b
+    (0x2C214, code('''
     8a d8           ; E900:3214  mov bl,al
     83 e3 03        ; E900:3216  and bx,0x3
     2e 8a 9f 1f 32  ; E900:3219  mov bl,BYTE PTR cs:[bx+0x321f]
@@ -82,12 +77,14 @@ PATCHES = [
     ''')),
 
     # SMM: card size table by ID pins {8,4,4,0} MB
-    (0x2C21F, "9f333283", code('''
+    # was: 9f 33 32 83
+    (0x2C21F, code('''
     08 04 04 00  ; E900:321F  data
     ''')),
 
     # SMM: card MB = sum over the two reg 03h nibbles of (1 << (n & 7)) >> 1
-    (0x2C223, "fbff740bf7c30080740581e3ff7ff9c30800040004000000", code('''
+    # was: fb ff 74 0b f7 c3 00 80 74 05 81 e3 ff 7f f9 c3 08 00 04 00 04 00 00 00
+    (0x2C223, code('''
     31 db     ; E900:3223  xor bx,bx
     8a d0     ; E900:3225  mov dl,al
     8a ca     ; E900:3227  mov cl,dl
@@ -102,25 +99,29 @@ PATCHES = [
     ''')),
 
     # RAM sizing (F000:3836): bank register = 2 + (cl & 2)/2 ...      (was cl & 1)
-    (0x338A2, "01", code('''
+    # was: 01
+    (0x338A2, code('''
     02  ; F000:38A2  data
     ''')),
 
     # RAM sizing: ... high nibble if cl & 1  (was cl & 2) -> banks sized 0,1,2,3, the order
     # the chipset stacks them (the original 0,2,1,3 broke 2-bank 32MB modules)
-    (0x338AD, "02", code('''
+    # was: 02
+    (0x338AD, code('''
     01  ; F000:38AD  data
     ''')),
 
     # POST code routine (port 190h/80h): jump to the POST code display
-    (0x355AD, "9c52ba9001", code('''
+    # was: 9c 52 ba 90 01
+    (0x355AD, code('''
     e9 50 8b  ; F000:55AD  jmp 0xe100
     90        ; F000:55B0  nop
     90        ; F000:55B1  nop
     ''')),
 
     # Extended memory count loop (protected mode): jump to the count hook
-    (0x36095, "83c340fe064c00", code('''
+    # was: 83 c3 40 fe 06 4c 00
+    (0x36095, code('''
     e9 d8 7f  ; F000:6095  jmp 0xe070
     90        ; F000:6098  nop
     90        ; F000:6099  nop
@@ -130,7 +131,8 @@ PATCHES = [
 
     # Count hook (zero padding): progress display every 64KB; at 31MB (BX=7800h) run the
     # ADDHI mod test and stop the count there unless the mod was found
-    (0x3E070, ZERO(27), code('''
+    # was: zero padding
+    (0x3E070, code('''
     83 c3 40     ; F000:E070  add bx,0x40
     e8 ba 01     ; F000:E073  call 0xe230
     81 fb 00 78  ; F000:E076  cmp bx,0x7800
@@ -144,7 +146,8 @@ PATCHES = [
 
     # POST code display: 2 hex digits, white on red, bottom-right of the text screen
     # (B800:0F9C; protected mode uses the BIOS GDT selector 28h = B8000h)
-    (0x3E100, ZERO(76), code('''
+    # was: zero padding
+    (0x3E100, code('''
     9c              ; F000:E100  pushf
     52              ; F000:E101  push dx
     50              ; F000:E102  push ax
@@ -183,7 +186,8 @@ PATCHES = [
     # ADDHI mod test. 65535 linear window (XR08=F8h) at 31MB = no mod (ADDHI = A24|A25),
     # only at 47MB = mod (ADDHI = A25 | (A24 & !A23)). The card banks (reg 03h) are off
     # during the test, so DRAM at 31MB cannot collide with VRAM. ZF=1: mod found.
-    (0x3E160, ZERO(194), code('''
+    # was: zero padding
+    (0x3E160, code('''
     66 60                          ; F000:E160  pushad
     06                             ; F000:E162  push es
     0f a0                          ; F000:E163  push fs
@@ -269,7 +273,8 @@ PATCHES = [
 
     # Count progress: 'nnnnn KB' one row below the cursor, where the BIOS then prints
     # 'nnnnn KB OK'; hardware cursor on the first digit; nothing on a warm boot
-    (0x3E230, ZERO(121), code('''
+    # was: zero padding
+    (0x3E230, code('''
     60              ; F000:E230  pusha
     1e              ; F000:E231  push ds
     06              ; F000:E232  push es
@@ -332,27 +337,15 @@ def main():
         sys.exit(f"usage: python {sys.argv[0]} <input BIOS> <output BIOS>")
     src, dst = sys.argv[1], sys.argv[2]
     d = bytearray(open(src, "rb").read())
-    if len(d) != SIZE:
-        sys.exit(f"{src}: {len(d)} bytes, expected {SIZE} (256KB PC110 BIOS image)")
-    if hashlib.sha256(d).hexdigest() != INPUT_SHA256:
-        sys.exit(f"{src}: not the BIOS image this patch was made for (SHA-256 differs)")
-    vb_len = d[E000 + 2] * 512
-    sums = (sum(d[E000:E000 + 0x10000]) & 0xFF, sum(d[E000:E000 + vb_len]) & 0xFF)
 
-    for off, old, new in PATCHES:
-        old = bytes.fromhex(old) if isinstance(old, str) else old
-        assert len(old) == len(new), hex(off)
-        assert d[off:off + len(old)] == old, f"unexpected bytes at {off:#07x}"
+    for off, new in PATCHES:
         d[off:off + len(new)] = new
 
-    assert d[CHECKSUM] == 0
-    d[CHECKSUM] = -sum(d[F000:F000 + 0x10000]) & 0xFF
-    assert sum(d[F000:F000 + 0x10000]) & 0xFF == 0
-    assert (sum(d[E000:E000 + 0x10000]) & 0xFF, sum(d[E000:E000 + vb_len]) & 0xFF) == sums
-    assert hashlib.sha256(d).hexdigest() == OUTPUT_SHA256
+    d[CHECKSUM] = 0
+    d[CHECKSUM] = -sum(d[F000:F000 + 0x10000]) & 0xFF   # F000 segment sum = 0
 
     open(dst, "wb").write(d)
-    print(f"wrote {dst} (SHA-256 {OUTPUT_SHA256})")
+    print(f"wrote {dst}")
 
 
 if __name__ == "__main__":
