@@ -1,14 +1,28 @@
-"""Build a BIOS image with the INT 13h extensions (28-bit LBA) front handler.
+"""IBM PC110 BIOS patch: INT 13h extensions (28-bit LBA)
 
-usage: python pc110_lbapatch.py <in.bin> <out.bin>      (stand-alone: needs only Python)
- - puts the code of tools/lba28.S at F000:FH_OFF (free area, 0xCC filled)
- - patches the two places that set the INT 13h vector so that they point to FH
+usage: python pc110_lbapatch.py [--no-version] <in.bin> <out.bin>
+       python pc110_lbapatch.py --check <in.bin>
+
+Only Python is needed.  The input is the 256KB PC110 BIOS image (the original, or with the 32MB patch and / or the pm patch
+applied, in any order); the output is a complete 256KB image to flash.
+ - puts the code of tools/lba28.S (1584 bytes) at F000:0300 (0xCC filler; only its own bytes have to be free)
+ - patches the two places that set the INT 13h vector so that they point to it
      F000:D04C  (file 0x3D04C)  main driver   mov es:[4Ch], 0D2D7h
      F000:94C8  (file 0x394C8)  PCMCIA driver mov ax, 952Ah   (card registration)
- - re-balances the F000 checksum (0x3FFFF)
- - says whether the input already has the patch ("patched" or not) and refuses to patch twice
+ - re-balances the F000 checksum (0x3FFFF); the byte sums of the lower and E000 halves are untouched
+ - writes the row "LBA Patch 1.00" into the version table F000:0080 (Easy-Setup > Config > SystemBoard shows it once the
+   pm patch is in; --no-version leaves the table alone)
+ - says whether the input already has the patch and refuses to patch twice
 
-usage: python pc110_lbapatch.py --check <in.bin>     prints the state; exit code 0 = patched, 1 = not patched, 2 = other
+Messages
+  patched <in> -> <out>
+  already patched <in> -> <out>      (output = input, unchanged; a missing version row is added)
+  not patched: other LBA code already in (N bytes differ)
+  not patched: F000:0300 area in use
+  not patched: INT 13h sites ...
+  not patched: <file> is not 256KB
+  On an error no output is written and the exit code is 1.
+--check prints the state only:  patched (exit code 0) / patched (other code: N bytes differ) (0) / not patched (1) / unknown: <reason> (2)
 """
 import os
 import subprocess
@@ -18,7 +32,13 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 F000 = 0x30000
 FH_OFF = int(os.environ.get('LBA_OFF', '0x300'), 0)
-AREA_END = 0x1F00           # F000:0080-1EFF is the 0xCC filler
+VERSION = ('LBA Patch', '1.00')
+VER_ROM = 0x30080              # F000:0080 version table: "VERTAB2\0" + 7 rows of label 20 + 0 + value 4 + 0, then a balance byte
+VER_ROM_MAGIC = b'VERTAB2\0'    # (the pm patch shows it in Easy-Setup; the 32MB patch writes its row the same way)
+SLOTS, LABEL, VALUE = 7, 20, 4
+SLOT = LABEL + VALUE + 2
+TBL_LEN = len(VER_ROM_MAGIC) + SLOTS * SLOT
+AREA_END = 0x1F00           # F000:0300-1EFF is 0xCC filler in the original (other patches use the part above this one)
 PATCH_MAIN = 0x3D04C        # imm16 = D2D7
 PATCH_CARD = 0x394C8        # imm16 = 952A
 
@@ -107,6 +127,38 @@ def asm_at(src, addr, defs=()):
         return bytes(code), sym
 
 
+def ver_rows(d):
+    if bytes(d[VER_ROM:VER_ROM + 8]) != VER_ROM_MAGIC:
+        return [('', '')] * SLOTS
+    t = bytes(d[VER_ROM + 8:VER_ROM + 8 + SLOTS * SLOT])
+    return [(t[i * SLOT:i * SLOT + LABEL].decode('latin1').rstrip(),
+             t[i * SLOT + LABEL + 1:i * SLOT + LABEL + 1 + VALUE].decode('latin1').rstrip()) for i in range(SLOTS)]
+
+
+def ver_add(d):
+    """Write VERSION into the F000 table (the byte sum of the table area is kept).  None if done or already there,
+    else the reason it was not written."""
+    rows = ver_rows(d)
+    label, value = VERSION
+    if (label, value) in rows:
+        return None
+    idx = next((i for i, r in enumerate(rows) if r[0] == label), None)
+    if idx is None:
+        idx = next((i for i, r in enumerate(rows) if r == ('', '')), None)
+    if idx is None:
+        return 'no blank version row'
+    rows[idx] = (label, value)
+    old = bytes(d[VER_ROM:VER_ROM + TBL_LEN + 1])
+    if old != b'\xcc' * len(old) and old[:8] != VER_ROM_MAGIC:
+        return 'F000:0080 is in use'
+    new = bytearray(VER_ROM_MAGIC)
+    for l, v in rows:
+        new += (l[:LABEL].ljust(LABEL) + '\0' + v[:VALUE].ljust(VALUE) + '\0').encode('latin1')
+    new.append((sum(old) - sum(new)) & 0xFF)
+    d[VER_ROM:VER_ROM + TBL_LEN + 1] = new
+    return None
+
+
 def lba_state(b, code):
     """(state, detail): is the LBA28 patch in the image `b`?  state = 'none' | 'patched' | 'other-code' | 'unknown'.
     The patch = both INT 13h vector sites point to FH (F000:FH_OFF) and the FH area holds the code."""
@@ -114,7 +166,7 @@ def lba_state(b, code):
     c = int.from_bytes(b[PATCH_CARD:PATCH_CARD + 2], 'little')
     area = b[F000 + FH_OFF:F000 + FH_OFF + len(code)]
     if m == 0xD2D7 and c == 0x952A:
-        if all(x == 0xCC for x in b[F000 + FH_OFF:F000 + AREA_END]):
+        if all(x == 0xCC for x in b[F000 + FH_OFF:F000 + FH_OFF + len(code)]):      # only its own bytes (APM / charging code sit above)
             return 'none', ''
         return 'unknown', 'F000:%04X area in use' % FH_OFF
     if m == FH_OFF and c == FH_OFF:
@@ -132,12 +184,17 @@ def main():
         print('\n'.join('    ' + code[i:i + 32].hex(' ') for i in range(0, len(code), 32)))
         print('""")')
         return
-    check = sys.argv[1:2] == ['--check']
-    if len(sys.argv) != 3:
-        sys.exit('usage: pc110_lbapatch.py <in.bin> <out.bin> | --check <in.bin>')
-    src = sys.argv[2] if check else sys.argv[1]
+    args = [a for a in sys.argv[1:] if a != '--no-version']
+    ver = len(args) == len(sys.argv) - 1
+    check = args[:1] == ['--check']
+    if len(args) != 2:
+        sys.exit('usage: pc110_lbapatch.py [--no-version] <in.bin> <out.bin> | --check <in.bin>')
+    src = args[1] if check else args[0]
     b = bytearray(open(src, 'rb').read())
     if len(b) != 0x40000:
+        if check:
+            print('unknown: %s is not 256KB' % src)
+            sys.exit(2)
         sys.exit('not patched: %s is not 256KB' % src)
     defs = [d for d in os.environ.get('LBA_DEFS', '').split(',') if d]
     if os.environ.get('LBA_SRC') or defs or 'LBA_OFF' in os.environ:
@@ -152,10 +209,11 @@ def main():
         print({'none': 'not patched', 'patched': 'patched', 'other-code': 'patched (other code: %s)' % detail,
                'unknown': 'unknown: ' + detail}[state])
         sys.exit({'none': 1, 'patched': 0, 'other-code': 0, 'unknown': 2}[state])
-    dst = sys.argv[2]
+    dst = args[1]
     if state == 'patched':
+        added = ver and bool(not ver_add(b)) and ver_rows(b) != ver_rows(bytearray(open(src, 'rb').read()))
         open(dst, 'wb').write(b)
-        print('already patched %s -> %s' % (src, dst))
+        print('already patched %s -> %s%s' % (src, dst, ' (version row added)' if added else ''))
         return
     if state != 'none':
         sys.exit('not patched: ' + ('other LBA code already in (%s)' % detail if state == 'other-code' else detail))
@@ -163,13 +221,14 @@ def main():
     e000 = sum(b[0x20000:0x30000]) % 256
     low = sum(b[:0x20000]) % 256
     b[F000 + FH_OFF:F000 + FH_OFF + len(code)] = code
+    why = ver_add(b) if ver else None
     b[PATCH_MAIN:PATCH_MAIN + 2] = FH_OFF.to_bytes(2, 'little')
     b[PATCH_CARD:PATCH_CARD + 2] = FH_OFF.to_bytes(2, 'little')
     b[0x3FFFF] = (-sum(b[F000:0x3FFFF])) & 0xFF
     assert sum(b[F000:]) % 256 == 0
     assert sum(b[0x20000:0x30000]) % 256 == e000 and sum(b[:0x20000]) % 256 == low
     open(dst, 'wb').write(b)
-    print('patched %s -> %s' % (src, dst))
+    print('patched %s -> %s%s' % (src, dst, ' (version row not written: %s)' % why if why else ''))
 
 
 if __name__ == '__main__':

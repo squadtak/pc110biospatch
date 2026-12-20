@@ -4,6 +4,7 @@
 Usage:
     python pc110_32mbpatch.py <input BIOS> <output BIOS>
     python pc110_32mbpatch.py --check <input BIOS>
+    python pc110_32mbpatch.py --no-version <input BIOS> <output BIOS>
 
 Only Python is needed. The input is the 256KB PC110 BIOS image; the output
 is a complete 256KB image to flash.
@@ -19,6 +20,15 @@ Messages
   not patched: unexpected bytes at <addresses>
   not patched: <file> is not 256KB
   On an error no output is written and the exit code is 1.
+
+Version row: the row "32MB Patch  1.00" is written to the version table
+of the Easy-Setup SystemBoard pop-up (F000:0080, "VERTAB2", the table the
+Easy-Setup menu patch pc110_pmpatch.py shows; same format as pc110_verinfo.py
+--add: a row with the same label is replaced, else the first blank row is
+used). On a BIOS without the menu patch the table is created and stays unseen
+until the menu patch is applied, which keeps its rows. An already patched
+image without the row gets it ("already patched ... (version row added)").
+--no-version leaves the table alone.
 
 --check prints the state only:
   patched                                  exit code 0
@@ -61,6 +71,15 @@ E000_SUM = (0x20000, 0x28DFF)  # E000 segment start, filler byte that balances i
 F000_SUM = (0x30000, 0x3E2B0)   # F000 segment start, checksum byte F000:E2B0
 FREE = (0x3E070, 0x3E2B0)     # F000:E070-E2B0, zero in the original BIOS
 BANK_FIX = (0x338A2, 0x338AD)  # RAM sizing fix: in every version of this patch
+
+VERSION = ("32MB Patch", "1.00")
+VER_ROM = 0x30080              # F000:0080 version table: "VERTAB2\0" + 7 rows
+VER_ROM_MAGIC = b"VERTAB2\0"   # of label 20 + 0 + value 4 + 0, then a balance byte
+VER_MAGIC = b"VERINFO\0"       # the same rows in the packed Easy-Setup half
+SLOTS, LABEL, VALUE = 7, 20, 4
+SLOT = LABEL + VALUE + 2
+TBL_LEN = len(VER_ROM_MAGIC) + SLOTS * SLOT
+STUB_END = 0x2BF               # start of the LZW-packed Easy-Setup image
 
 SITE = "site"   # original code/data must be there
 AREA = "area"   # zero padding
@@ -333,6 +352,86 @@ PATCHES = [
 ]
 
 
+def lzw_dec(data):
+    """Unpack the Easy-Setup image (GIF-style LZW, 9-12 bit codes)."""
+    out, nbits, limit, nxt, table, prev, bp = bytearray(), 9, 0x200, 0x102, dict(), None, 0
+    def expand(c):
+        s = bytearray()
+        while c > 0xFF:
+            p, ch = table[c]
+            s.append(ch)
+            c = p
+        s.append(c)
+        return bytes(reversed(s))
+    while bp + nbits <= len(data) * 8:
+        c = 0
+        for i in range(nbits):
+            c |= ((data[(bp + i) >> 3] >> ((bp + i) & 7)) & 1) << i
+        bp += nbits
+        if c == 0x101:
+            break
+        if c == 0x100:
+            nbits, limit, nxt, table, prev = 9, 0x200, 0x102, dict(), None
+            continue
+        if prev is None:
+            out.append(c)
+            prev = c
+            continue
+        s = expand(c) if c < nxt or c <= 0xFF else expand(prev) + expand(prev)[:1]
+        out += s
+        table[nxt] = (prev, s[0])
+        nxt += 1
+        prev = c
+        if nxt >= limit and nbits < 12:
+            nbits += 1
+            limit <<= 1
+    return bytes(out)
+
+
+def ver_rows(d):
+    """The 6 version rows [(label, value)]: from the F000 table, else from the
+    packed Easy-Setup slots (menu patch without a table), else blank."""
+    def parse(t):
+        return [(t[i * SLOT:i * SLOT + LABEL].decode("latin1").rstrip(),
+                 t[i * SLOT + LABEL + 1:i * SLOT + LABEL + 1 + VALUE].decode("latin1").rstrip())
+                for i in range(SLOTS)]
+    if bytes(d[VER_ROM:VER_ROM + 8]) == VER_ROM_MAGIC:
+        return parse(bytes(d[VER_ROM + 8:VER_ROM + TBL_LEN]))
+    try:
+        es = lzw_dec(bytes(d[STUB_END:0x20000]))
+        at = es.find(VER_MAGIC)
+        if at >= 0:
+            at += len(VER_MAGIC)
+            return parse(es[at:at + SLOTS * SLOT])
+    except Exception:
+        pass
+    return [("", "")] * SLOTS
+
+
+def ver_add(d):
+    """Write VERSION into the F000 table (byte sum of the table area kept).
+    Returns None if done or already there, else the reason it was not written."""
+    rows = ver_rows(d)
+    label, value = VERSION
+    if (label, value) in rows:
+        return None
+    idx = next((i for i, r in enumerate(rows) if r[0] == label), None)
+    if idx is None:
+        idx = next((i for i, r in enumerate(rows) if r == ("", "")), None)
+    if idx is None:
+        return "no blank version row"
+    rows[idx] = (label, value)
+    old = bytes(d[VER_ROM:VER_ROM + TBL_LEN + 1])
+    if old != b"\xcc" * len(old) and old[:8] != VER_ROM_MAGIC:
+        return "F000:0080 is in use"
+    new = bytearray(VER_ROM_MAGIC)
+    for l, v in rows:
+        new += (l[:LABEL].ljust(LABEL) + "\0" + v[:VALUE].ljust(VALUE) + "\0").encode("latin1")
+    new.append((sum(old) - sum(new)) & 0xFF)
+    d[VER_ROM:VER_ROM + TBL_LEN + 1] = new
+    return None
+
+
 def state(d):
     """(state, detail), state = 'none' | 'patched' | 'other-code' | 'unknown'."""
     regions = [(off, name, kind, was, was if new is None else new)
@@ -355,10 +454,12 @@ def state(d):
 
 
 def main():
-    check = sys.argv[1:2] == ["--check"]
-    if len(sys.argv) != 3:
-        sys.exit("usage: pc110_32mbpatch.py <in.bin> <out.bin> | --check <in.bin>")
-    src = sys.argv[2] if check else sys.argv[1]
+    args = [a for a in sys.argv[1:] if a != "--no-version"]
+    ver = len(args) == len(sys.argv) - 1
+    check = args[:1] == ["--check"]
+    if len(args) != 2:
+        sys.exit("usage: pc110_32mbpatch.py [--no-version] <in.bin> <out.bin> | --check <in.bin>")
+    src = args[1] if check else args[0]
     d = bytearray(open(src, "rb").read())
     if len(d) != 0x40000:
         if check:
@@ -372,10 +473,14 @@ def main():
                "other-code": "patched (other code: %s)" % detail,
                "unknown": "unknown: " + detail}[st])
         sys.exit({"none": 1, "patched": 0, "other-code": 0, "unknown": 2}[st])
-    dst = sys.argv[2]
+    dst = args[1]
     if st == "patched":
+        note = ""
+        if ver and VERSION not in ver_rows(d):
+            why = ver_add(d)
+            note = " (version row not written: %s)" % why if why else " (version row added)"
         open(dst, "wb").write(d)
-        print("already patched %s -> %s" % (src, dst))
+        print("already patched %s -> %s%s" % (src, dst, note))
         return
     if st != "none":
         sys.exit("not patched: " + ("other 32MB patch code already in (%s)" % detail
@@ -384,6 +489,7 @@ def main():
     for off, _, _, _, new in PATCHES:
         if new is not None:
             d[off:off + len(new)] = new
+    why = ver_add(d) if ver else None
 
     checksum(d, VB_SUM[0], VB_SUM[1], VB_SUM[1] + 1 - VB_SUM[0])    # video BIOS
     checksum(d, E000_SUM[0], E000_SUM[1], 0x10000)                   # E000 segment
@@ -391,7 +497,7 @@ def main():
     assert state(d)[0] == "patched"
 
     open(dst, "wb").write(d)
-    print("patched %s -> %s" % (src, dst))
+    print("patched %s -> %s%s" % (src, dst, " (version row not written: %s)" % why if why else ""))
 
 
 if __name__ == "__main__":
