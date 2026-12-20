@@ -10,11 +10,17 @@ fix 32MB stuck bug.
 
 supporting lba28(up to 137gb). pcmcia ata device is not tested.
 
-## ps2
-* pc110_ps2menupatch.py
+## misc
+* pc110_miscpatch.py
 
-adding ps2.exe settings on easy-setup. not fully implementation. not good icon...
+adding:
+* ps2.exe settings on easy-setup. not good icon...
 
+* off state charging feature. 
+
+* implemeted ultrachg(charging while in use)
+
+* APM 1.2
 
 ## usage
 
